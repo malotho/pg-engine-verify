@@ -1,0 +1,50 @@
+# Layer 1 — Multi-Type Fidelity, Wide Strings, DML (UPDATE/DELETE/UPSERT/RETURNING), Constraints
+
+statement ok
+CREATE TABLE items (
+    id INT PRIMARY KEY,
+    sku TEXT UNIQUE NOT NULL,
+    qty INT CHECK (qty >= 0),
+    price NUMERIC(10, 2),
+    created_on DATE,
+    meta JSONB,
+    payload TEXT
+);
+
+statement ok
+INSERT INTO items VALUES
+(1, 'SKU-001', 10, 19.99, '2026-01-15', '{"color":"red","tags":["a","b"]}', repeat('x', 5000)),
+(2, 'SKU-002',  0,  0.00, '2026-02-20', '{"color":"blue","tags":[]}',      'short'),
+(3, 'SKU-003', 42, 99.50, '2026-03-10', NULL,                              NULL);
+
+# CHECK constraint violation must fail
+statement error
+INSERT INTO items VALUES (4, 'SKU-004', -5, 10.00, '2026-04-01', NULL, 'bad');
+
+# UNIQUE violation must fail
+statement error
+INSERT INTO items VALUES (5, 'SKU-001', 5, 10.00, '2026-04-01', NULL, 'dup');
+
+# ON CONFLICT DO UPDATE (UPSERT)
+statement ok
+INSERT INTO items (id, sku, qty, price, created_on, meta, payload)
+VALUES (1, 'SKU-001', 25, 21.50, '2026-01-15', '{"color":"green"}', repeat('y', 6000))
+ON CONFLICT (id) DO UPDATE SET qty = EXCLUDED.qty, price = EXCLUDED.price, meta = EXCLUDED.meta, payload = EXCLUDED.payload;
+
+# DELETE + UPDATE + verify wide payload lengths and JSONB access
+statement ok
+DELETE FROM items WHERE id = 2;
+
+statement ok
+UPDATE items SET qty = qty + 8 WHERE id = 3;
+
+query ITII nosort
+SELECT id, sku, qty, COALESCE(length(payload), -1) FROM items ORDER BY id;
+----
+1 SKU-001 25 6000
+3 SKU-003 50 -1
+
+query T nosort
+SELECT meta->>'color' FROM items WHERE id = 1;
+----
+green

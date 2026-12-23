@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  e2e-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install PostgreSQL 17 and build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-17 postgresql-client-17 postgresql-contrib-17 \
+            libpq-dev python3-venv build-essential jq git
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Provision verification suite
+        run: ./setup_all.sh
+
+      - name: Run all 18 suites against isolated local PostgreSQL 17
+        run: |
+          # Run cluster as postgres user or non-root runner user directly via initdb
+          ./run_all.sh \
+            --start-local-pg \
+            --pg-bin /usr/lib/postgresql/17/bin \
+            --table-am heap \
+            --profile all \
+            --quick
+
+      - name: Upload scorecard and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg-engine-verify-report
+          path: |
+            results/latest/report.md
+            results/latest/summary.json
+            results/latest/artifacts/
+            results/latest/logs/

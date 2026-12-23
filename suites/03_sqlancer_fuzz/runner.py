@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Layer 1 — SQLancer-Style Logic Bug Fuzzer (TLP + NoREC + Cross-AM / GUC Differential).
+
+Catches silent wrong-result bugs in predicates, codecs, custom scans, indexes,
+aggregates, NULL 3VL handling, updates, deletes, and storage maintenance.
+"""
+
+import argparse
+import os
+import random
+import sys
+import time
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../lib")))
+import pg_helpers as h
+
+
+def make_random_predicate(rng: random.Random, depth: int = 0) -> str:
+    txt_lits = ["'alpha'", "'beta'", "'a%'", "'%e%'", "''"]
+    atoms = [
+        f"c_int {rng.choice(['=', '<>', '<', '<=', '>', '>='])} {rng.choice([-50, 0, 1, 7, 42, 100, 500])}",
+        f"c_big {rng.choice(['=', '<', '>'])} {rng.choice([-1000, 0, 500, 10000])}",
+        f"c_flt {rng.choice(['<', '<=', '>', '>='])} {rng.choice([-10.5, 0.0, 25.5, 99.9])}",
+        f"c_num {rng.choice(['=', '<', '>'])} {rng.choice(['0.00', '10.50', '50.00'])}::numeric",
+        f"c_txt {rng.choice(['=', '<>', 'LIKE', 'ILIKE'])} {rng.choice(txt_lits)}",
+        f"c_bool IS {rng.choice(['TRUE', 'FALSE', 'UNKNOWN', 'NOT TRUE', 'NOT FALSE'])}",
+        f"{rng.choice(['c_int', 'c_big', 'c_txt', 'c_flt', 'c_date'])} IS {rng.choice(['NULL', 'NOT NULL'])}",
+        f"c_int BETWEEN {rng.choice([-20, 0, 10])} AND {rng.choice([15, 80, 200])}",
+        f"c_int IN ({', '.join(str(rng.choice([-10, 0, 5, 10, 42, 99])) for _ in range(3))})",
+        f"c_date {rng.choice(['<', '>=', '='])} DATE '{rng.choice(['2024-01-15', '2025-06-01', '2026-03-10'])}'",
+        "c_int = c_big",
+        "COALESCE(c_int, -1) > 10",
+        "length(c_txt) > 3",
+    ]
+    if depth >= 2 or rng.random() < 0.45:
+        return rng.choice(atoms)
+    op = rng.choice(["AND", "OR", "NOT"])
+    if op == "NOT":
+        return f"(NOT ({make_random_predicate(rng, depth + 1)}))"
+    return f"(({make_random_predicate(rng, depth + 1)}) {op} ({make_random_predicate(rng, depth + 1)}))"
+
+
+def setup_twin_tables(conn, dbname: str, table_am: str, ref_am: str, do_diff: bool, rng: random.Random):
+    ddl = """
+    CREATE TABLE {name} (
+        id INT PRIMARY KEY,
+        c_int INT,
+        c_big BIGINT,
+        c_flt DOUBLE PRECISION,
+        c_num NUMERIC(12, 2),
+        c_txt TEXT,
+        c_bool BOOLEAN,
+        c_date DATE
+    ) USING {am}
+    """
+    with conn.cursor() as cur:
+        cur.execute("DROP TABLE IF EXISTS fuzz_target, fuzz_ref")
+        cur.execute(ddl.format(name="fuzz_target", am=table_am))
+        cur.execute("CREATE INDEX idx_ft_int ON fuzz_target (c_int)")
+        cur.execute("CREATE INDEX idx_ft_txt ON fuzz_target (c_txt)")
+        if do_diff:
+            cur.execute(ddl.format(name="fuzz_ref", am=ref_am))
+            cur.execute("CREATE INDEX idx_fr_int ON fuzz_ref (c_int)")
+            cur.execute("CREATE INDEX idx_fr_txt ON fuzz_ref (c_txt)")
+
+        words = ["alpha", "beta", "gamma", "delta", "epsilon", "ALPHA", "", "engine_test", "hello world", None]
+        dates = ["2024-01-01", "2024-01-15", "2025-06-01", "2026-03-10", "2026-12-23", None]
+        rows = []
+        for i in range(1, 2001):
+            c_int = None if rng.random() < 0.12 else rng.choice([-50, -10, 0, 1, 5, 7, 10, 42, 99, 100, 500, rng.randint(-100, 600)])
+            c_big = None if rng.random() < 0.12 else rng.choice([-1000, 0, 10, 42, 500, 10000, rng.randint(-2000, 12000)])
+            c_flt = None if rng.random() < 0.12 else round(rng.uniform(-50.0, 150.0), 3)
+            c_num = None if rng.random() < 0.12 else f"{rng.choice([0.0, 10.5, 50.0, round(rng.uniform(-100, 200), 2)]):.2f}"
+            c_txt = rng.choice(words)
+            c_bool = rng.choice([True, False, None])
+            c_date = rng.choice(dates)
+            rows.append((i, c_int, c_big, c_flt, c_num, c_txt, c_bool, c_date))
+
+        for tbl in (["fuzz_target", "fuzz_ref"] if do_diff else ["fuzz_target"]):
+            with cur.copy(f"COPY {tbl} (id, c_int, c_big, c_flt, c_num, c_txt, c_bool, c_date) FROM STDIN") as cp:
+                for r in rows:
+                    cp.write_row(r)
+            cur.execute(f"DELETE FROM {tbl} WHERE id % 13 = 0")
+            cur.execute(f"UPDATE {tbl} SET c_int = COALESCE(c_int, 0) + 7, c_txt = COALESCE(c_txt, 'patched') WHERE id % 11 = 0")
+            cur.execute(f"UPDATE {tbl} SET c_bool = NULL WHERE id % 29 = 0")
+            cur.execute(f"ANALYZE {tbl}")
+    conn.commit()
+
+    # Run configured maintenance (VACUUM or custom compaction) outside a transaction block
+    h.run_maintenance(dbname, "fuzz_target")
+
+
+def main() -> int:
+    t0 = time.time()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--db", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--iterations", type=int, default=60)
+    ap.add_argument("--seed", type=int, default=20261223)
+    args = ap.parse_args()
+
+    table_am = h.get_table_am()
+    ref_am = h.get_reference_am()
+    do_diff = h.is_differential_enabled()
+    alt_guc = h.get_alt_guc()
+    rng = random.Random(args.seed)
+
+    conn = h.connect(args.db, table_am=table_am)
+    failures = []
+    tlp_checks = 0
+    norec_checks = 0
+    diff_checks = 0
+    alt_guc_checks = 0
+
+    try:
+        setup_twin_tables(conn, args.db, table_am, ref_am, do_diff, rng)
+
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM fuzz_target ORDER BY id")
+            all_ids = [r[0] for r in cur.fetchall()]
+            cur.execute("SELECT COUNT(*), COALESCE(SUM(c_int), 0), MIN(c_int), MAX(c_int) FROM fuzz_target")
+            base_agg = cur.fetchone()
+
+        agg_sql = (
+            "SELECT COUNT(*), COALESCE(SUM(c_int), 0), COALESCE(SUM(c_big), 0), "
+            "MIN(c_txt), MAX(c_txt), MIN(c_date), MAX(c_date) "
+            "FROM {tbl} WHERE ({pred})"
+        )
+
+        for it in range(args.iterations):
+            pred = make_random_predicate(rng)
+
+            # 1. TLP WHERE Oracle: P U (NOT P) U (P IS NULL) == ALL ROWS
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT id FROM fuzz_target WHERE ({pred})")
+                r_true = [r[0] for r in cur.fetchall()]
+                cur.execute(f"SELECT id FROM fuzz_target WHERE NOT ({pred})")
+                r_false = [r[0] for r in cur.fetchall()]
+                cur.execute(f"SELECT id FROM fuzz_target WHERE ({pred}) IS NULL")
+                r_null = [r[0] for r in cur.fetchall()]
+            tlp_checks += 1
+
+            combined = sorted(r_true + r_false + r_null)
+            if combined != all_ids:
+                failures.append(
+                    f"TLP mismatch iter {it} pred=({pred}): len(all)={len(all_ids)} vs "
+                    f"true={len(r_true)}+false={len(r_false)}+null={len(r_null)}={len(combined)}"
+                )
+                break
+
+            # 2. NoREC Oracle: optimized WHERE COUNT(*) == unoptimized CASE SUM
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT COUNT(*) FROM fuzz_target WHERE ({pred})")
+                opt_cnt = cur.fetchone()[0]
+                cur.execute(f"SELECT COALESCE(SUM(CASE WHEN ({pred}) THEN 1 ELSE 0 END), 0) FROM fuzz_target")
+                unopt_cnt = cur.fetchone()[0]
+            norec_checks += 1
+            if opt_cnt != unopt_cnt:
+                failures.append(f"NoREC mismatch iter {it} pred=({pred}): opt={opt_cnt} vs unopt={unopt_cnt}")
+                break
+
+            # 3. Cross-AM Differential Oracle (target AM vs reference AM)
+            target_res = None
+            if do_diff or alt_guc:
+                with conn.cursor() as cur:
+                    cur.execute(agg_sql.format(tbl="fuzz_target", pred=pred))
+                    target_res = cur.fetchone()
+                conn.commit()
+
+            if do_diff:
+                with conn.cursor() as cur:
+                    cur.execute(agg_sql.format(tbl="fuzz_ref", pred=pred))
+                    ref_res = cur.fetchone()
+                conn.commit()
+                diff_checks += 1
+                if target_res != ref_res:
+                    failures.append(
+                        f"{table_am}-vs-{ref_am} mismatch iter {it} pred=({pred}): {table_am}={target_res!r} {ref_am}={ref_res!r}"
+                    )
+                    break
+
+                if it % 5 == 0:
+                    gb_sql = (
+                        "SELECT c_bool, COUNT(*), COALESCE(SUM(c_int), 0) "
+                        "FROM {tbl} WHERE ({pred}) GROUP BY c_bool ORDER BY c_bool NULLS FIRST"
+                    )
+                    with conn.cursor() as cur:
+                        cur.execute(gb_sql.format(tbl="fuzz_target", pred=pred))
+                        rn = cur.fetchall()
+                        cur.execute(gb_sql.format(tbl="fuzz_ref", pred=pred))
+                        rh = cur.fetchall()
+                    conn.commit()
+                    diff_checks += 1
+                    if rn != rh:
+                        failures.append(f"GROUP BY differential mismatch iter {it} pred=({pred}): {rn!r} vs {rh!r}")
+                        break
+
+            # 4. Optional alternative-GUC Differential Oracle (e.g. custom scan or index scan toggle)
+            if alt_guc:
+                gk, gv = alt_guc
+                with conn.cursor() as cur:
+                    cur.execute(f"SET LOCAL {gk} = '{gv}'")
+                    cur.execute(agg_sql.format(tbl="fuzz_target", pred=pred))
+                    alt_res = cur.fetchone()
+                conn.commit()
+                alt_guc_checks += 1
+                if alt_res != target_res:
+                    failures.append(
+                        f"alt-GUC ({gk}={gv}) mismatch iter {it} pred=({pred}): alt={alt_res!r} default={target_res!r}"
+                    )
+                    break
+
+        conn.commit()
+
+        metrics = {
+            "iterations": args.iterations,
+            "tlp_checks": tlp_checks,
+            "norec_checks": norec_checks,
+            "diff_am_checks": diff_checks,
+            "alt_guc_checks": alt_guc_checks,
+            "base_rows": len(all_ids),
+            "base_agg_sum": int(base_agg[1]),
+            "failures": len(failures),
+        }
+
+        if failures:
+            for f in failures:
+                print("FAIL:", f)
+            h.write_result(args.out, "03_sqlancer_fuzz", "Layer 1: SQL Correctness", "FAIL", t0, failures[0], metrics)
+            return 1
+
+        extras = []
+        if diff_checks:
+            extras.append(f"{diff_checks} {table_am}-vs-{ref_am}")
+        if alt_guc_checks:
+            extras.append(f"{alt_guc_checks} alt-GUC")
+        extra_str = (" + " + " + ".join(extras)) if extras else ""
+        summary = f"0 logic bugs across {tlp_checks} TLP + {norec_checks} NoREC{extra_str} checks"
+        print("PASS:", summary)
+        h.write_result(args.out, "03_sqlancer_fuzz", "Layer 1: SQL Correctness", "PASS", t0, summary, metrics)
+        return 0
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

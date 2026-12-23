@@ -1,0 +1,89 @@
+# Layer 1 — INNER, LEFT, RIGHT, FULL OUTER, CROSS, SELF JOINs, SEMI/ANTI Subqueries, Set Ops
+
+statement ok
+CREATE TABLE dept (did INT PRIMARY KEY, dname TEXT, budget NUMERIC(12,2));
+
+statement ok
+CREATE TABLE emp (eid INT PRIMARY KEY, ename TEXT, did INT, mgr_id INT, salary INT);
+
+statement ok
+INSERT INTO dept VALUES
+(10, 'Engineering', 500000.00),
+(20, 'Sales',       300000.00),
+(30, 'Research',    200000.00),
+(40, 'EmptyDept',   100000.00);
+
+statement ok
+INSERT INTO emp VALUES
+(1, 'Alice',   10, NULL, 180000),
+(2, 'Bob',     10, 1,    150000),
+(3, 'Charlie', 20, 1,    120000),
+(4, 'Diana',   20, 3,    130000),
+(5, 'Eve',     NULL, 1,  110000),
+(6, 'Frank',   99, 2,    95000);
+
+# FULL OUTER JOIN preserving unmatched rows on both sides
+query TT rowsort
+SELECT COALESCE(d.dname, 'NO_DEPT'), COALESCE(e.ename, 'NO_EMP')
+FROM dept d FULL OUTER JOIN emp e ON d.did = e.did;
+----
+EmptyDept NO_EMP
+Engineering Alice
+Engineering Bob
+NO_DEPT Eve
+NO_DEPT Frank
+Research NO_EMP
+Sales Charlie
+Sales Diana
+
+# Correlated EXISTS / NOT EXISTS (semi-join & anti-join)
+query T rowsort
+SELECT d.dname FROM dept d WHERE NOT EXISTS (SELECT 1 FROM emp e WHERE e.did = d.did);
+----
+EmptyDept
+Research
+
+# Correlated scalar subquery: employees earning above their own department average
+query TI rowsort
+SELECT e.ename, e.salary
+FROM emp e
+WHERE e.salary > (SELECT AVG(e2.salary) FROM emp e2 WHERE e2.did = e.did);
+----
+Alice 180000
+Diana 130000
+
+# Self-join manager lookup
+query TT rowsort
+SELECT e.ename, COALESCE(m.ename, 'CEO')
+FROM emp e LEFT JOIN emp m ON e.mgr_id = m.eid;
+----
+Alice CEO
+Bob Alice
+Charlie Alice
+Diana Charlie
+Eve Alice
+Frank Bob
+
+# UNION, UNION ALL, INTERSECT, EXCEPT
+query I rowsort
+SELECT did FROM dept INTERSECT SELECT did FROM emp WHERE did IS NOT NULL;
+----
+10
+20
+
+query I rowsort
+SELECT did FROM dept EXCEPT SELECT did FROM emp WHERE did IS NOT NULL;
+----
+30
+40
+
+# LATERAL join top-1 earner per department
+query TTI rowsort
+SELECT d.dname, top_e.ename, top_e.salary
+FROM dept d
+JOIN LATERAL (
+    SELECT e.ename, e.salary FROM emp e WHERE e.did = d.did ORDER BY e.salary DESC LIMIT 1
+) top_e ON true;
+----
+Engineering Alice 180000
+Sales Diana 130000

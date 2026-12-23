@@ -1,0 +1,104 @@
+# Layer 1 — SQL Three-Valued Logic (3VL), NULL semantics, CASE, COALESCE, NULLIF, Arithmetic
+
+statement ok
+CREATE TABLE t_expr (
+    id INT PRIMARY KEY,
+    a INT,
+    b INT,
+    x DOUBLE PRECISION,
+    flag BOOLEAN,
+    tag TEXT
+);
+
+statement ok
+INSERT INTO t_expr VALUES
+(1,  10,   2,  1.5,  true,  'alpha'),
+(2,  20,   0, -2.5,  false, 'beta'),
+(3,  NULL, 5,  0.0,  NULL,  'gamma'),
+(4,  15, NULL, NULL, true,  NULL),
+(5, -10,  -3,  4.25, false, ''),
+(6,   0,   0,  0.0,  true,  'ALPHA');
+
+# 3VL NULL truth tables
+query I rowsort
+SELECT id FROM t_expr WHERE flag = true;
+----
+1
+4
+6
+
+query I rowsort
+SELECT id FROM t_expr WHERE NOT (flag = true);
+----
+2
+5
+
+query I rowsort
+SELECT id FROM t_expr WHERE flag IS NOT TRUE;
+----
+2
+3
+5
+
+query I rowsort
+SELECT id FROM t_expr WHERE (a > 10 OR b = 5) AND (tag IS DISTINCT FROM 'beta');
+----
+3
+4
+
+query I rowsort
+SELECT id FROM t_expr WHERE a IS NOT DISTINCT FROM NULL;
+----
+3
+
+# IN / NOT IN with NULL trap (SQL standard critical edge case)
+query I rowsort
+SELECT id FROM t_expr WHERE a NOT IN (10, 20, NULL);
+----
+
+query I rowsort
+SELECT id FROM t_expr WHERE a NOT IN (10, 20);
+----
+4
+5
+6
+
+# COALESCE, NULLIF, CASE short-circuiting (must not divide by zero when b=0!)
+query II rowsort
+SELECT id, CASE WHEN b IS NULL OR b = 0 THEN -999 ELSE a / b END FROM t_expr;
+----
+1 5
+2 -999
+3 NULL
+4 -999
+5 3
+6 -999
+
+query IT rowsort
+SELECT id, COALESCE(NULLIF(tag, ''), 'EMPTY_OR_NULL') FROM t_expr;
+----
+1 alpha
+2 beta
+3 gamma
+4 EMPTY_OR_NULL
+5 EMPTY_OR_NULL
+6 ALPHA
+
+# BETWEEN, LIKE, ILIKE, regex
+query I rowsort
+SELECT id FROM t_expr WHERE a BETWEEN -10 AND 15;
+----
+1
+4
+5
+6
+
+query I rowsort
+SELECT id FROM t_expr WHERE tag ILIKE 'alp%';
+----
+1
+6
+
+# Expected division by zero error
+statement error
+SELECT 10 / 0;

@@ -1,0 +1,17 @@
+# Provisioned dependencies, upstream repos, and compiled helper binaries
+vendor/
+
+# Run outputs, logs, and scorecards
+results/
+
+# Local private environment overrides
+config.env
+
+# Python / Go / OS artifacts
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+suites/08_drivers_orm_compat/go_pgx_test/go.sum
+.DS_Store
+*.log
