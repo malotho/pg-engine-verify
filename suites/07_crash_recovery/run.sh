@@ -12,6 +12,24 @@ if [[ -z "${PG_BIN_DIR:-}" || ! -x "${PG_BIN_DIR}/initdb" || ! -x "${PG_BIN_DIR}
     exit 0
 fi
 
+# When testing a remote custom Table AM with only vanilla local postgres binaries,
+# skip cleanly if the local PG_BIN_DIR does not have the required extension(s) installed.
+if [[ "${TABLE_AM:-heap}" != "heap" && -n "${PG_EXTENSIONS:-}" && -x "${PG_BIN_DIR}/pg_config" ]]; then
+    LOCAL_SHAREDIR="$("${PG_BIN_DIR}/pg_config" --sharedir 2>/dev/null || true)"
+    if [[ -n "${LOCAL_SHAREDIR}" ]]; then
+        IFS=',' read -r -a _req_exts <<< "${PG_EXTENSIONS}"
+        for _ext in "${_req_exts[@]}"; do
+            _ext="${_ext// /}"
+            [[ -z "${_ext}" ]] && continue
+            if [[ ! -f "${LOCAL_SHAREDIR}/extension/${_ext}.control" ]]; then
+                write_suite_result "${OUT_JSON}" "07_crash_recovery" "Layer 2: ACID & Crash Safety" "SKIP" "0" \
+                    "Local PG_BIN_DIR lacks extension '${_ext}' required for isolated SIGKILL test of AM '${TABLE_AM}'" "{}"
+                exit 0
+            fi
+        done
+    fi
+fi
+
 "${E2E_PYTHON}" "${SUITE_DIR}/runner.py" \
     --pg-bin "${PG_BIN_DIR}" \
     --table-am "${TABLE_AM}" \
