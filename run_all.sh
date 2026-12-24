@@ -372,11 +372,19 @@ else
     export PGDATABASE="${PGDATABASE:-postgres}"
     export PGHOST_TCP="${PGHOST}"
     log_info "Connecting to target server ${PGUSER}@${PGHOST}:${PGPORT}/${PGDATABASE} (hostaddr=${PGHOSTADDR:-direct}, sslmode=${PGSSLMODE:-default})..."
-    SERVER_VERSION="$(psql_exec postgres -At -c "SELECT version();" 2>/dev/null | head -n 1 || echo "unreachable")"
+    CONNECT_ERR_LOG="${RUN_DIR}/logs/connect_check.err"
+    mkdir -p "${RUN_DIR}/logs"
+    SERVER_VERSION="$(psql_exec postgres -At -c "SELECT version();" 2>"${CONNECT_ERR_LOG}" | head -n 1 || echo "unreachable")"
+    if [[ -z "${SERVER_VERSION}" ]]; then
+        SERVER_VERSION="unreachable"
+    fi
 fi
 
 if [[ "${SERVER_VERSION}" == "unreachable" ]]; then
     log_err "Could not connect to PostgreSQL at ${PGHOST}:${PGPORT} as ${PGUSER}."
+    if [[ -s "${CONNECT_ERR_LOG:-/dev/null}" ]]; then
+        log_err "Connection error: $(cat "${CONNECT_ERR_LOG}")"
+    fi
     exit 1
 fi
 log_ok "Target: ${SERVER_VERSION%%,*}"
