@@ -19,6 +19,10 @@ def get_conn_params(dbname: Optional[str] = None) -> dict:
         "port": int(os.environ.get("PGPORT", "5432")),
         "user": os.environ.get("PGUSER", "postgres"),
         "dbname": dbname or os.environ.get("PGDATABASE", "postgres"),
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 3,
     }
     hostaddr = os.environ.get("PGHOSTADDR", "").strip()
     if hostaddr:
@@ -83,6 +87,7 @@ def run_maintenance(dbname: str, table_name: str) -> None:
     try:
         with ac.cursor() as cur:
             cur.execute("SET search_path TO public")
+            cur.execute("SET lock_timeout = '60s'")
             cur.execute(sql)
     finally:
         ac.close()

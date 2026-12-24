@@ -79,6 +79,7 @@ def main() -> int:
     conn.close()
 
     stop_at = time.time() + args.seconds
+    stop_ev = threading.Event()
     lock = threading.Lock()
     next_id = [2001]
     live_expected = [2000]
@@ -90,7 +91,7 @@ def main() -> int:
         rng = random.Random(7700 + wid)
         c = h.connect(args.db, autocommit=False)
         try:
-            while time.time() < stop_at:
+            while time.time() < stop_at and not stop_ev.is_set():
                 r = rng.random()
                 ts = time.perf_counter()
                 try:
@@ -127,13 +128,20 @@ def main() -> int:
                         ops_total[0] += 1
                         lat_ms.append((time.perf_counter() - ts) * 1000.0)
                 except psycopg.Error as exc:
-                    c.rollback()
+                    try:
+                        c.rollback()
+                    except Exception:
+                        pass
                     if getattr(exc, "sqlstate", "") not in ("40001", "40P01"):
                         with lock:
                             errors.append(f"soak worker {wid}: {exc}")
+                        stop_ev.set()
                         break
         finally:
-            c.close()
+            try:
+                c.close()
+            except Exception:
+                pass
 
     telemetry_rows = []
 
@@ -142,8 +150,9 @@ def main() -> int:
         step = 0
         interval = max(2, min(10, args.seconds // 4))
         try:
-            while time.time() < stop_at:
-                time.sleep(interval)
+            while time.time() < stop_at and not stop_ev.is_set():
+                if stop_ev.wait(timeout=interval):
+                    break
                 step += 1
                 cpu_pct = 0.0
                 mem_source = "local_ps"
@@ -169,6 +178,7 @@ def main() -> int:
                 except Exception as exc:
                     with lock:
                         errors.append(f"soak maintenance: {exc}")
+                    stop_ev.set()
                     break
                 with lock:
                     cur_ops = ops_total[0]
@@ -183,7 +193,10 @@ def main() -> int:
                 })
                 print(f"[SOAK t={telemetry_rows[-1]['elapsed_sec']:5.1f}s] ops={cur_ops} rss={rss}MB ({mem_source}) disk={disk_bytes}B")
         finally:
-            c.close()
+            try:
+                c.close()
+            except Exception:
+                pass
 
     t_run = time.time()
     threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)] + [threading.Thread(target=monitor_and_maintain)]
