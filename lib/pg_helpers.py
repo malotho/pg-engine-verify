@@ -20,10 +20,28 @@ def get_conn_params(dbname: Optional[str] = None) -> dict:
         "user": os.environ.get("PGUSER", "postgres"),
         "dbname": dbname or os.environ.get("PGDATABASE", "postgres"),
     }
+    hostaddr = os.environ.get("PGHOSTADDR", "").strip()
+    if hostaddr:
+        params["hostaddr"] = hostaddr
+    sslmode = os.environ.get("PGSSLMODE", "").strip()
+    if sslmode:
+        params["sslmode"] = sslmode
     pw = os.environ.get("PGPASSWORD", "")
     if pw:
         params["password"] = pw
     return params
+
+
+def write_jdk_hosts_file(path: str) -> Optional[str]:
+    """Write a JVM -Djdk.net.hosts.file mapping PGHOST -> PGHOSTADDR for SNI routing."""
+    host = os.environ.get("PGHOST", "").strip()
+    hostaddr = os.environ.get("PGHOSTADDR", "").strip()
+    if not host or not hostaddr or host == hostaddr:
+        return None
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f"{hostaddr} {host}\n")
+    return path
 
 
 def connect(dbname: Optional[str] = None, autocommit: bool = False, table_am: Optional[str] = None):

@@ -27,9 +27,15 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--profile", required=True)
+    ap.add_argument("--track", default="")
     ap.add_argument("--table-am", required=True)
     ap.add_argument("--reference-am", default="heap")
     ap.add_argument("--server-version", default="unknown")
+    ap.add_argument("--engine-name", default="")
+    ap.add_argument("--engine-commit", default="")
+    ap.add_argument("--run-label", default="")
+    ap.add_argument("--hardware-info", default="")
+    ap.add_argument("--environment-info", default="")
     ap.add_argument("--quick", action="store_true")
     args = ap.parse_args()
 
@@ -49,9 +55,16 @@ def main() -> int:
         total_dur += float(r.get("duration_sec", 0.0))
 
     summary = {
+        "schema_version": 2,
         "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "track": args.track or args.profile,
         "profile": args.profile,
         "quick_mode": args.quick,
+        "engine_name": args.engine_name or "PostgreSQL",
+        "engine_commit": args.engine_commit,
+        "run_label": args.run_label,
+        "hardware_info": args.hardware_info,
+        "environment_info": args.environment_info,
         "table_am": args.table_am,
         "reference_am": args.reference_am,
         "server_version": args.server_version,
@@ -70,9 +83,16 @@ def main() -> int:
         "# PostgreSQL Engine End-to-End Verification Scorecard",
         "",
         f"- **Generated (UTC):** `{summary['generated_at']}`",
-        f"- **Profile:** `{args.profile}` (`quick={args.quick}`)",
+        f"- **Track / Profile:** `{summary['track']}` / `{args.profile}` (`quick={args.quick}`)",
+        f"- **Engine:** `{summary['engine_name']}`" + (f" (`{args.engine_commit}`)" if args.engine_commit else ""),
         f"- **Table Access Method:** `{args.table_am}` (reference: `{args.reference_am}`)",
         f"- **Server Version:** `{args.server_version}`",
+    ]
+    if args.hardware_info:
+        lines.append(f"- **Hardware:** `{args.hardware_info}`")
+    if args.environment_info:
+        lines.append(f"- **Environment:** `{args.environment_info}`")
+    lines.extend([
         f"- **Overall Verdict:** **{summary['overall_status']}** — "
         f"`{counts['PASS']}` PASS, `{counts['FAIL']}` FAIL, `{counts['WARN']}` WARN, `{counts['SKIP']}` SKIP "
         f"(total `{total_dur:.1f}s`)",
@@ -81,7 +101,7 @@ def main() -> int:
         "",
         "| Suite | Layer | Status | Time (s) | Summary | Key Metrics |",
         "|---|---|---|---:|---|---|",
-    ]
+    ])
 
     for r in results:
         sid = r.get("suite_id", "unknown")

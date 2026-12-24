@@ -11,26 +11,29 @@ source "${SCRIPT_DIR}/lib/common.sh"
 INSTALL_SYS_DEPS=0
 SKIP_NETWORK=0
 BUILD_OPTIONAL_UPSTREAM=1
+WITH_ENDURANCE_TOOLS=0
 
 usage() {
     cat <<EOF
 Usage: $0 [options]
 
 Options:
-  --install-sys-deps   On Debian/Ubuntu Linux, install missing OS packages via apt-get
-  --offline            Skip git clones / pip downloads / Go module downloads (validate local only)
-  --skip-upstream      Skip cloning optional upstream benchmark repos
-  -h, --help           Show this help
+  --install-sys-deps     On Debian/Ubuntu Linux, install missing OS packages via apt-get
+  --with-endurance-tools Build/fetch heavy endurance & chaos tools (BenchBase, SQLancer + libs, elle-cli, HammerDB Docker image)
+  --offline              Skip git clones / pip downloads / Go module downloads (validate local only)
+  --skip-upstream        Skip cloning optional upstream benchmark repos
+  -h, --help             Show this help
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --install-sys-deps) INSTALL_SYS_DEPS=1; shift ;;
-        --offline)          SKIP_NETWORK=1; shift ;;
-        --skip-upstream)    BUILD_OPTIONAL_UPSTREAM=0; shift ;;
-        -h|--help)          usage; exit 0 ;;
-        *)                  log_err "Unknown option: $1"; usage; exit 1 ;;
+        --install-sys-deps)     INSTALL_SYS_DEPS=1; shift ;;
+        --with-endurance-tools) WITH_ENDURANCE_TOOLS=1; shift ;;
+        --offline)              SKIP_NETWORK=1; shift ;;
+        --skip-upstream)        BUILD_OPTIONAL_UPSTREAM=0; shift ;;
+        -h|--help)              usage; exit 0 ;;
+        *)                      log_err "Unknown option: $1"; usage; exit 1 ;;
     esac
 done
 
@@ -190,7 +193,58 @@ else
     log_info "Maven not installed — built-in zero-Maven Python SQLancer (TLP + NoREC + Differential) will run."
 fi
 
-# 5. Build Go pgx/v5 driver compatibility binary
+# 5. Optional heavy endurance & chaos tools (BenchBase, elle-cli, HammerDB Docker)
+if [[ "${WITH_ENDURANCE_TOOLS}" -eq 1 && "${SKIP_NETWORK}" -eq 0 ]]; then
+    log_head "Step 3b/5 — Provisioning Endurance & Chaos Tools (SQLancer, elle-cli, BenchBase, HammerDB)"
+    ELLE_VERSION="0.1.11"
+    ELLE_DIR="${VENDOR_DIR}/elle-cli"
+    if ! find "${ELLE_DIR}" -name 'elle-cli*standalone*.jar' 2>/dev/null | grep -q .; then
+        log_info "Downloading official elle-cli ${ELLE_VERSION} (jepsen-io/elle JVM checker)..."
+        mkdir -p "${ELLE_DIR}"
+        if curl -fsSL -o "${VENDOR_DIR}/elle-cli.zip" "https://github.com/ligurio/elle-cli/releases/download/${ELLE_VERSION}/elle-cli-bin-${ELLE_VERSION}.zip"; then
+            unzip -qo "${VENDOR_DIR}/elle-cli.zip" -d "${ELLE_DIR}"
+            rm -f "${VENDOR_DIR}/elle-cli.zip"
+            log_ok "Installed elle-cli ${ELLE_VERSION}."
+        else
+            log_warn "Failed to download elle-cli ${ELLE_VERSION}."
+        fi
+    else
+        log_ok "elle-cli already installed."
+    fi
+
+    BB_DIR="${VENDOR_DIR}/benchbase"
+    if [[ ! -f "${BB_DIR}/benchbase.jar" ]]; then
+        if command -v mvn >/dev/null 2>&1 && command -v java >/dev/null 2>&1; then
+            log_info "Cloning & building CMU BenchBase (PostgreSQL profile)..."
+            BB_SRC="${VENDOR_DIR}/benchbase-src"
+            rm -rf "${BB_SRC}" "${BB_DIR}"
+            mkdir -p "${BB_DIR}"
+            if git clone --depth 1 --quiet https://github.com/cmu-db/benchbase.git "${BB_SRC}"; then
+                sed -i.bak 's|<arg>-Werror</arg>||g' "${BB_SRC}/pom.xml" || true
+                if (cd "${BB_SRC}" && mvn -q clean package -P postgres -DskipTests -Dfmt.skip=true >/dev/null 2>&1); then
+                    tar -xzf "${BB_SRC}/target/benchbase-postgres.tgz" -C "${BB_DIR}" --strip-components=1
+                    log_ok "Built CMU BenchBase (${BB_DIR}/benchbase.jar)."
+                else
+                    log_warn "BenchBase build failed (requires JDK 23+); skipping."
+                fi
+                rm -rf "${BB_SRC}"
+            fi
+        else
+            log_warn "Maven/Java not installed; skipping BenchBase build."
+        fi
+    else
+        log_ok "CMU BenchBase already installed."
+    fi
+
+    if command -v docker >/dev/null 2>&1; then
+        log_info "Pulling official HammerDB PostgreSQL image (tpcorg/hammerdb:postgres)..."
+        docker pull --quiet tpcorg/hammerdb:postgres >/dev/null 2>&1 && log_ok "HammerDB image ready." || log_warn "Docker pull for tpcorg/hammerdb:postgres skipped/failed."
+    else
+        log_info "Docker not available; install HammerDB natively or start Docker to enable 20_hammerdb."
+    fi
+fi
+
+# 6. Build Go pgx/v5 driver compatibility binary
 log_head "Step 4/5 — Building Real-World Go (pgx/v5) Driver Verification Binary"
 GO_PGX_DIR="${SUITE_ROOT}/suites/08_drivers_orm_compat/go_pgx_test"
 GO_PGX_BIN="${VENDOR_DIR}/bin/go_pgx_test"
@@ -246,6 +300,10 @@ cap = {
     "pg_regress_ready": bool(build_dir and os.path.isfile(os.path.join(build_dir, "src/test/regress/pg_regress"))),
     "isolationtester_ready": bool(build_dir and os.path.isfile(os.path.join(build_dir, "src/test/isolation/pg_isolation_regress"))),
     "sqlancer_jar": sqlancer_jar,
+    "elle_cli_ready": any("elle-cli" in f and f.endswith(".jar") for _, _, fs in os.walk(os.path.join(os.path.dirname(out), "elle-cli")) for f in fs),
+    "benchbase_ready": os.path.isfile(os.path.join(os.path.dirname(out), "benchbase", "benchbase.jar")),
+    "docker_ready": shutil.which("docker") is not None,
+    "fio_ready": shutil.which("fio") is not None,
     "sqlsmith_bin": shutil.which("sqlsmith") or "",
     "tpch_dbgen_bin": os.path.join(repos, "tpch-kit/dbgen/dbgen") if os.path.isfile(os.path.join(repos, "tpch-kit/dbgen/dbgen")) else "",
     "upstream_repos": {

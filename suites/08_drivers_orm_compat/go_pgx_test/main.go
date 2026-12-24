@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
+	"net"
 	"os"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -15,9 +18,33 @@ func main() {
 		os.Exit(2)
 	}
 	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, os.Args[1])
+	cfg, err := pgxpool.ParseConfig(os.Args[1])
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "pgxpool.New error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "pgxpool.ParseConfig error: %v\n", err)
+		os.Exit(1)
+	}
+
+	// Honor libpq-style PGHOSTADDR so TLS-SNI connects to the gateway IP while preserving SNI ServerName.
+	if hostAddr := os.Getenv("PGHOSTADDR"); hostAddr != "" {
+		sniHost := cfg.ConnConfig.Host
+		if cfg.ConnConfig.TLSConfig != nil && sniHost != "" {
+			cfg.ConnConfig.TLSConfig.ServerName = sniHost
+		} else if os.Getenv("PGSSLMODE") == "require" || os.Getenv("PGSSLMODE") == "prefer" {
+			cfg.ConnConfig.TLSConfig = &tls.Config{
+				ServerName:         sniHost,
+				InsecureSkipVerify: true,
+			}
+		}
+		targetPort := fmt.Sprintf("%d", cfg.ConnConfig.Port)
+		dialer := &net.Dialer{Timeout: 10 * time.Second}
+		cfg.ConnConfig.DialFunc = func(dialCtx context.Context, network, _ string) (net.Conn, error) {
+			return dialer.DialContext(dialCtx, network, net.JoinHostPort(hostAddr, targetPort))
+		}
+	}
+
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "pgxpool.NewWithConfig error: %v\n", err)
 		os.Exit(1)
 	}
 	defer pool.Close()

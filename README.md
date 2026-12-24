@@ -1,106 +1,88 @@
 # pg-engine-verify
 
-A self-contained, 6-layer end-to-end verification and benchmarking harness for **PostgreSQL**, PostgreSQL forks, and **custom PostgreSQL Table Access Methods (TAMs)** / storage engines.
+A self-contained, vendor-neutral **21-suite** verification, fuzzing, chaos, endurance, and benchmarking harness for **PostgreSQL**, PostgreSQL forks, and **custom PostgreSQL Table Access Methods (TAMs)** / storage engines.
 
-Instead of checking only synthetic speed numbers, `pg-engine-verify` proves real-world SQL correctness, ACID isolation, `SIGKILL` crash durability, multi-language driver/ORM compatibility, OLTP throughput, OLAP/HTAP analytics, and production chaos/soak stability end to end — including automatic **differential oracle verification** against PostgreSQL's reference `heap` engine whenever you test a custom `--table-am`.
+Runs either as one suite or split into **7 independent tracks** (`sql`, `acid`, `bench`, `fuzz`, `soak`, `chaos`, `storage`) with automatic **differential oracle verification** against PostgreSQL's reference `heap` engine and clean, machine-readable JSON/Markdown/CSV outputs ready for any external reporter (Allure, dashboards, docs sites).
 
-## 18 Verification Suites Across 6 Layers
+---
 
-| Layer | Suite ID | What It Proves |
+## 7 Independent Tracks & 21 Suites
+
+| Track (`--track`) | Suites | What It Proves |
 |---|---|---|
-| **1. SQL Correctness & Fuzzing** | `01_sqllogictest` | Standard `.test` corpus (3VL NULLs, JOINs, CTEs, windows, type coercion, DML) with optional differential `--table-am` vs `--reference-am` and `--alt-guc` parity checks |
-| | `02_pg_regress_isolation` | Standalone PostgreSQL 15–18 SQL/MVCC/DDL regression pack (`MERGE`, generated columns, `SAVEPOINT`, `COPY`, `SKIP LOCKED`, writable CTEs) + automatic official `pg_regress` & `pg_isolation_regress` when `--pg-src`/`--pg-build` are provided |
-| | `03_sqlancer_fuzz` | SQLancer-style **TLP** (Ternary Logic Partitioning), **NoREC**, and **Cross-AM / GUC Differential** logic-bug fuzzer (+ optional upstream Java SQLancer when Maven is present) |
-| | `04_sqlsmith_fuzz` | Random complex PostgreSQL AST crash/panic/`XX000` fuzzer (nested CTEs, lateral joins, windows, `GROUPING SETS`, JSONB, arrays, regex) |
-| **2. ACID, Isolation & Crash Safety** | `05_hermitage_isolation` | Full Martin Kleppmann **Hermitage** anomaly matrix (G0, G1a, G1b, G1c, P4, G-single, G2-item, G2) across `READ COMMITTED`, `REPEATABLE READ`, and `SERIALIZABLE` |
-| | `06_elle_acid_verifier` | Concurrent bank-conservation workload + **Elle-style** list-append dependency-graph cycle detector (`ww`/`wr`/`rw`) verifying zero anomalies under `SERIALIZABLE` |
-| | `07_crash_recovery` | Repeated hard `SIGKILL` (`kill -9`) mid-transaction, mid-`CHECKPOINT`, mid-DDL, and mid-maintenance on an isolated temp cluster, verifying 100% committed durability, 0% uncommitted leaks, `REINDEX` + `seq == idx` parity, and `pg_amcheck` (when installed) |
-| **3. Drivers, ORMs & Backup** | `08_drivers_orm_compat` | Real client compatibility: **Python `psycopg` v3** (binary/text wire protocol, prepared statements, `COPY`, named server cursors, `LISTEN/NOTIFY`), **SQLAlchemy 2** ORM + `pg_catalog` reflection + transactional DDL migrations, **Go `pgx/v5`**, and **`pg_dump`/`pg_restore` bit-exact SHA-256 round-trip** |
-| **4. OLTP Workloads** | `09_tpcc_oltp` | Full 9-table **TPC-C** (New-Order, Payment, Order-Status, Delivery, Stock-Level) with consistency invariant verification and TPS / tpmC / latency reporting |
-| | `10_pgbench_postgresbench` | `pgbench` (RW simple & RO prepared) with accounting invariant check + upstream `ClickHouse/PostgresBench` integration |
-| | `11_ycsb_sysbench` | Zipfian hot-key **YCSB Workloads A–F** + `sysbench`-style point/range/index-update/non-index-update diagnostic matrix |
-| **5. Analytics (OLAP) & HTAP** | `12_tpch_analytics` | Real 8-table **TPC-H** + all **22 official queries (Q1–Q22)** with exact row-by-row differential parity against `--reference-am` |
-| | `13_tpcds_analytics` | Star-schema **TPC-DS** multi-CTE, `ROLLUP`, `CUBE`, `GROUPING SETS`, `EXCEPT`/`INTERSECT`, and window suite with differential verification |
-| | `14_job_imdb` | **Join Order Benchmark (JOB / IMDb)** 21-table multi-way join suite using upstream `gregrahn/join-order-benchmark` queries with differential verification |
-| | `15_clickbench` | Official **`ClickHouse/ClickBench`** 105-column `hits` schema + all **43 official queries** (CI synthetic mode with differential & storage-ratio check, plus `--clickbench-full` mode) |
-| | `16_htap_tpcch` | Live **HTAP** mixed workload: concurrent OLTP mutations + `REPEATABLE READ` OLAP aggregations verifying zero torn snapshots + concurrent maintenance |
-| **6. Production Ops, Chaos & Soak** | `17_ops_chaos` | `work_mem = 64kB` spill-to-disk verification, online DDL (`CREATE/DROP INDEX CONCURRENTLY`, `ALTER TABLE`) under live concurrent writes, 80-client connection storm, 256KB TOAST/bytea integrity, `statement_timeout`, and deadlock (`40P01`) recovery |
-| | `18_soak` | Configurable continuous mixed-workload soak (`--soak-seconds N`) recording time-series RSS memory, table storage footprint, TPS, and P95/P99 latency to CSV with exact row-count accounting |
+| **`sql`** | `01_sqllogictest`, `02_pg_regress_isolation`, `04_sqlsmith_fuzz`, `08_drivers_orm_compat` | SQL 3VL/NULL/JOIN/CTE/window parity, PG 15–18 regressions (+ compiled `pg_regress`/`pg_isolation_regress`), random AST crash fuzzing, and real drivers (`psycopg3`, `SQLAlchemy 2`, Go `pgx/v5`, `pg_dump`/`pg_restore` SHA-256) |
+| **`acid`** | `05_hermitage_isolation`, `06_elle_acid_verifier`, `07_crash_recovery` | Kleppmann Hermitage anomaly matrix, bank-conservation + Elle dependency-cycle check (+ official **`jepsen-io/elle` `elle-cli`** when provisioned), and repeated `SIGKILL` crash recovery + `pg_amcheck` |
+| **`bench`** | `09_tpcc_oltp`, `10_pgbench_postgresbench`, `11_ycsb_sysbench`, `12_tpch_analytics`, `13_tpcds_analytics`, `14_job_imdb`, `15_clickbench`, `16_htap_tpcch` | Full OLTP (TPC-C, `pgbench`, YCSB A–F, sysbench), OLAP (TPC-H Q1–Q22, TPC-DS, upstream JOB, official 43-query ClickBench w/ storage ratio vs `heap`), and live HTAP mixed workloads |
+| **`fuzz`** | `03_sqlancer_fuzz` | Built-in Python TLP/NoREC/Cross-AM differential fuzzer **plus real upstream Java SQLancer** (`QUERY_PARTITIONING`, `NOREC`, `PQS`) when `--sqlancer-java` or `--track fuzz` is used |
+| **`soak`** | `17_ops_chaos`, `18_soak`, `19_benchbase`, `20_hammerdb` | `work_mem` spill + live online DDL + connection storm, configurable `--soak-hours` endurance soak (with pluggable `--telemetry-hook` for real remote pod/host RSS), **CMU BenchBase**, and **TPC-Council HammerDB TPROC-C** |
+| **`chaos`** | `06_elle_acid_verifier` (w/ `--chaos-hook`) | Concurrent `SERIALIZABLE` `list-append` verified by official **`elle-cli`** while an external `--chaos-hook` injects live faults (pod kills, network delay, container restarts, etc.) |
+| **`storage`** | `21_fs_storage_torture` *(opt-in)* | `fio` 8 KiB mixed `randrw` + `fdatasync` + `crc32c` verification plus `xfstests` `fsx` & `fsstress` against `--fs-dir` (local or via `--storage-exec-prefix "ssh user@host"`) |
 
 ---
 
 ## Quick Start
 
-### 1. One-Time Setup (macOS or Linux)
+### 1. Provisioning
 ```bash
+# Fast core setup (Python venv, upstream SQL/OLAP repos, Go pgx/v5 binary):
 ./setup_all.sh
+
+# Full endurance & chaos toolchain (adds upstream Java SQLancer, elle-cli, CMU BenchBase, HammerDB Docker image):
+./setup_all.sh --with-endurance-tools
 ```
-On a fresh Debian/Ubuntu server, you can also let setup install required OS packages:
+On Debian/Ubuntu Linux, add `--install-sys-deps` to install OS packages automatically.
+
+### 2. Run Independent Tracks (or Monolithic Profiles)
 ```bash
-sudo ./setup_all.sh --install-sys-deps
+# Fast core CI check against an isolated auto-started PostgreSQL:
+./run_all.sh --start-local-pg --track sql,acid --quick
+
+# Run clean benchmarks (exclusive quiet window recommended):
+./run_all.sh --track bench --table-am my_am --reference-am heap --extension my_am
+
+# Run upstream Java SQLancer fuzzing for 10 minutes:
+./run_all.sh --track fuzz --sqlancer-java --sqlancer-oracle QUERY_PARTITIONING --sqlancer-seconds 600
+
+# Run a 4-hour endurance soak (BenchBase + HammerDB + 18_soak) with remote RSS telemetry:
+./run_all.sh --track soak --soak-hours 4 \
+  --benchbase-benchmark tpcc --benchbase-scale 20 \
+  --hammerdb-warehouses 20 --hammerdb-vusers 8 \
+  --telemetry-hook "/path/to/telemetry_hook.sh"
+
+# Run Jepsen/Elle with external fault injection (e.g., Chaos Mesh, Docker kill, or VM reset):
+./run_all.sh --track chaos \
+  --chaos-hook "/path/to/chaos_hook.sh" --chaos-interval 30 --chaos-seconds 180
+
+# Opt-in filesystem endurance torture:
+./run_all.sh --track storage --fs-dir /mnt/data/pg-verify-torture --soak-hours 1
 ```
 
-### 2. Run All 18 Suites Against an Auto-Started Local PostgreSQL Instance
-```bash
-# Fast end-to-end verification of all 18 suites (~1–2 minutes):
-./run_all.sh --start-local-pg --profile all --quick
-
-# CI / PR gate profile:
-./run_all.sh --start-local-pg --profile pr
-
-# Nightly medium-scale run:
-./run_all.sh --start-local-pg --profile nightly
-
-# Release qualification with long endurance soak (e.g., 1h or 48h):
-./run_all.sh --start-local-pg --profile release --soak-seconds 3600
-```
-
-### 3. Run Against an Existing / Remote PostgreSQL Server
-```bash
-export PGHOST=127.0.0.1
-export PGPORT=5432
-export PGUSER=postgres
-export PGPASSWORD=secret
-export PGDATABASE=postgres
-
-./run_all.sh --profile pr
-```
-*(Note: `07_crash_recovery` requires local `PG_BIN_DIR` binaries so it can safely spin up and `SIGKILL` a throwaway temporary cluster without touching your target server.)*
+Classic `--profile pr|nightly|release|soak|all` and `--suite <csv>` flags continue to work identically.
 
 ---
 
-## Testing Custom PostgreSQL Table Access Methods & Storage Engines
+## TLS / SNI & Remote Managed Databases
 
-`pg-engine-verify` is designed to validate any custom PostgreSQL storage engine or Table Access Method (e.g., columnar engines, LSM/B-tree replacements, custom extensions) with **automatic differential testing against `heap`**:
+Every driver (libpq/`psql`/`pgbench`/`pg_dump`, `psycopg3`, `SQLAlchemy 2`, Go `pgx/v5`, Java SQLancer, CMU BenchBase, and HammerDB) honors:
+- `PGHOST` (TLS/SNI hostname)
+- `PGHOSTADDR` (target IP/gateway override — passed to JVM drivers via `-Djdk.net.hosts.file` and HammerDB Docker via `--add-host`)
+- `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`
+- `PGSSLMODE` (`prefer`, `require`, `verify-full`, etc.)
 
-```bash
-./run_all.sh \
-  --start-local-pg \
-  --pg-bin /path/to/custom-pg/bin \
-  --table-am my_custom_am \
-  --reference-am heap \
-  --preload-libs my_engine \
-  --extension my_engine \
-  --alt-guc "my_engine.enable_custom_scan=off" \
-  --maintenance-sql "SELECT my_engine_compact('{table}')" \
-  --disk-size-sql "SELECT my_engine_disk_bytes('{table}'::regclass)" \
-  --profile all --quick
-```
-
-Whenever `--table-am` differs from `--reference-am` (`heap` by default), suites `01`, `03`, `12`, `13`, `14`, `15`, and `17` automatically create twin tables using both access methods and assert **bit-exact query result parity** (plus storage compression ratio vs. `heap` in ClickBench).
-
-You can also store local environment settings in an untracked `config.env` file (see [config.env.example](config.env.example)).
+See [config.env.example](config.env.example) for all environment variables and pluggable hook contracts.
 
 ---
 
-## Outputs & Scorecards
+## Outputs: Structured Data Only
 
 Every run writes a timestamped folder under `results/<run-id>/` (symlinked at `results/latest`):
-- `report.md` — Human-readable Markdown scorecard with PASS/FAIL/SKIP status, durations, and key metrics.
-- `summary.json` — Structured JSON summary for CI gates and dashboards.
-- `logs/<suite>.log` — Full stdout/stderr output for every suite.
+- `report.md` — Clean Markdown scorecard with track metadata, hardware disclosure, suite results, and metrics.
+- `summary.json` — Structured JSON (schema v2) for CI gates, Allure converters, dashboards, and docs sites.
 - `suites/<suite>.json` — Per-suite structured JSON results.
-- `artifacts/soak_telemetry.csv` — Time-series soak telemetry (ops, RSS memory, disk bytes).
+- `artifacts/` — Raw suite outputs (`soak_telemetry.csv`, `elle_result.txt`, `elle_history.json`, `sqlancer_java.log`, BenchBase/HammerDB outputs).
+- `logs/<suite>.log` — Full stdout/stderr for every suite.
+
+*(Presentation layers such as Allure HTML reports or SVG/interactive charts intentionally live downstream in your CI or docs repo, keeping `pg-engine-verify` lean and dependency-free.)*
 
 ## License
 

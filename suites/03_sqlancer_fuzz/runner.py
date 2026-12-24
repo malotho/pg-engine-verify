@@ -8,7 +8,10 @@ aggregates, NULL 3VL handling, updates, deletes, and storage maintenance.
 import argparse
 import os
 import random
+import re
+import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../lib")))
@@ -90,6 +93,127 @@ def setup_twin_tables(conn, dbname: str, table_am: str, ref_am: str, do_diff: bo
     h.run_maintenance(dbname, "fuzz_target")
 
 
+def run_upstream_java_sqlancer(
+    java_bin: str,
+    sqlancer_jar: str,
+    oracle: str,
+    threads: int,
+    timeout_sec: int,
+    table_am: str,
+    artifact_log: str,
+    install_template0: bool,
+) -> dict:
+    if not (java_bin and os.path.isfile(java_bin) and sqlancer_jar and os.path.isfile(sqlancer_jar)):
+        return {"ran": False, "reason": "Java or sqlancer.jar not configured"}
+
+    lib_dir = os.path.join(os.path.dirname(os.path.abspath(sqlancer_jar)), "lib")
+    classpath = f"{sqlancer_jar}:{lib_dir}/*" if os.path.isdir(lib_dir) else sqlancer_jar
+    host = os.environ.get("PGHOST", "127.0.0.1")
+    port = str(os.environ.get("PGPORT", "5432"))
+    user = os.environ.get("PGUSER", "postgres")
+    pw = os.environ.get("PGPASSWORD", "")
+    exts = [e.strip() for e in os.environ.get("PG_EXTENSIONS", "").split(",") if e.strip()]
+
+    # Prepare dedicated sqlancer role defaulting to TABLE_AM + entry database 'test'
+    admin = h.connect("postgres", autocommit=True)
+    role_name = "sqlancer"
+    role_pw = pw or "sqlancer"
+    try:
+        with admin.cursor() as cur:
+            if exts:
+                tpl = h.connect("template1", autocommit=True)
+                try:
+                    with tpl.cursor() as tcur:
+                        for ext in exts:
+                            tcur.execute(f'CREATE EXTENSION IF NOT EXISTS "{ext}"')
+                finally:
+                    tpl.close()
+                if install_template0:
+                    cur.execute("UPDATE pg_database SET datallowconn = true WHERE datname = 'template0'")
+                    tpl0 = h.connect("template0", autocommit=True)
+                    try:
+                        with tpl0.cursor() as t0cur:
+                            for ext in exts:
+                                t0cur.execute(f'CREATE EXTENSION IF NOT EXISTS "{ext}"')
+                    finally:
+                        tpl0.close()
+                        cur.execute("UPDATE pg_database SET datallowconn = false WHERE datname = 'template0'")
+            cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role_name,))
+            if cur.fetchone():
+                cur.execute(f'ALTER ROLE "{role_name}" LOGIN SUPERUSER PASSWORD %s', (role_pw,))
+            else:
+                cur.execute(f'CREATE ROLE "{role_name}" LOGIN SUPERUSER PASSWORD %s', (role_pw,))
+            cur.execute(f"ALTER ROLE \"{role_name}\" SET default_table_access_method = '{table_am}'")
+            cur.execute("SELECT 1 FROM pg_database WHERE datname = 'test'")
+            if not cur.fetchone():
+                cur.execute(f'CREATE DATABASE test OWNER "{role_name}"')
+    finally:
+        admin.close()
+
+    os.makedirs(os.path.dirname(os.path.abspath(artifact_log)), exist_ok=True)
+    work_dir = tempfile.mkdtemp(prefix="pg_verify_sqlancer_")
+    hosts_file = h.write_jdk_hosts_file(os.path.join(work_dir, "jdk_sni.hosts"))
+
+    cmd = [java_bin, "-Xmx2g"]
+    if hosts_file:
+        cmd.append(f"-Djdk.net.hosts.file={hosts_file}")
+    cmd.extend([
+        "-cp", classpath,
+        "sqlancer.Main",
+        "--num-threads", str(threads),
+        "--timeout-seconds", str(timeout_sec),
+        "--num-tries", "1000000",
+        "--num-queries", "5000",
+        "--log-each-select", "false",
+        "--username", role_name,
+        "--password", role_pw,
+        "--host", host,
+        "--port", port,
+        "postgres",
+        "--oracle", oracle,
+        "--test-collations", "false",
+    ])
+
+    print(f"[SQLancer-Java] oracle={oracle} threads={threads} timeout={timeout_sec}s default_am={table_am}")
+    try:
+        proc = subprocess.run(cmd, cwd=work_dir, capture_output=True, text=True, timeout=timeout_sec + 90)
+        combined = (proc.stdout + "\n" + proc.stderr).strip()
+        with open(artifact_log, "w", encoding="utf-8") as f:
+            f.write(combined + "\n")
+        q_counts = [int(x) for x in re.findall(r"Executed\s+(\d+)\s+queries", combined)]
+        queries_exec = max(q_counts) if q_counts else 0
+        rc = proc.returncode
+        tail = "\n".join(combined.splitlines()[-15:])
+        print(tail)
+        return {
+            "ran": True,
+            "rc": rc,
+            "oracle": oracle,
+            "queries_executed": queries_exec,
+            "artifact_log": artifact_log,
+            "error_excerpt": "" if rc == 0 else tail[-400:],
+        }
+    except subprocess.TimeoutExpired as exc:
+        with open(artifact_log, "w", encoding="utf-8") as f:
+            f.write((exc.stdout or "") + "\n" + (exc.stderr or "") + "\n[TIMEOUT]\n")
+        return {"ran": True, "rc": 124, "oracle": oracle, "queries_executed": 0, "artifact_log": artifact_log, "error_excerpt": "SQLancer timed out"}
+    finally:
+        # Clean up temporary databaseN databases created by SQLancer
+        try:
+            adm = h.connect("postgres", autocommit=True)
+            with adm.cursor() as cur:
+                cur.execute("SELECT datname FROM pg_database WHERE datname ~ '^database[0-9]+$'")
+                dbs = [r[0] for r in cur.fetchall()]
+                for d in dbs:
+                    cur.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()", (d,))
+                    cur.execute(f'DROP DATABASE IF EXISTS "{d}"')
+            adm.close()
+        except Exception:
+            pass
+        import shutil
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 def main() -> int:
     t0 = time.time()
     ap = argparse.ArgumentParser()
@@ -97,6 +221,14 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--iterations", type=int, default=60)
     ap.add_argument("--seed", type=int, default=20261223)
+    ap.add_argument("--java", action="store_true")
+    ap.add_argument("--java-bin", default="")
+    ap.add_argument("--sqlancer-jar", default="")
+    ap.add_argument("--oracle", default="QUERY_PARTITIONING")
+    ap.add_argument("--threads", type=int, default=2)
+    ap.add_argument("--timeout-seconds", type=int, default=60)
+    ap.add_argument("--artifact-log", default="")
+    ap.add_argument("--install-template0", action="store_true")
     args = ap.parse_args()
 
     table_am = h.get_table_am()
@@ -212,6 +344,22 @@ def main() -> int:
 
         conn.commit()
 
+        java_res = {"ran": False}
+        if args.java and not failures:
+            art_log = args.artifact_log or os.path.join(os.path.dirname(os.path.abspath(args.out)), "sqlancer_java.log")
+            java_res = run_upstream_java_sqlancer(
+                args.java_bin,
+                args.sqlancer_jar,
+                args.oracle,
+                args.threads,
+                args.timeout_seconds,
+                table_am,
+                art_log,
+                args.install_template0,
+            )
+            if java_res.get("ran") and java_res.get("rc", 0) != 0:
+                failures.append(f"SQLancer-Java ({args.oracle}) exited {java_res['rc']}: {java_res.get('error_excerpt', '')[:200]}")
+
         metrics = {
             "iterations": args.iterations,
             "tlp_checks": tlp_checks,
@@ -220,6 +368,10 @@ def main() -> int:
             "alt_guc_checks": alt_guc_checks,
             "base_rows": len(all_ids),
             "base_agg_sum": int(base_agg[1]),
+            "java_sqlancer_ran": bool(java_res.get("ran", False)),
+            "java_sqlancer_oracle": java_res.get("oracle", ""),
+            "java_sqlancer_queries": java_res.get("queries_executed", 0),
+            "java_sqlancer_rc": java_res.get("rc", 0),
             "failures": len(failures),
         }
 
@@ -234,6 +386,8 @@ def main() -> int:
             extras.append(f"{diff_checks} {table_am}-vs-{ref_am}")
         if alt_guc_checks:
             extras.append(f"{alt_guc_checks} alt-GUC")
+        if java_res.get("ran"):
+            extras.append(f"Java SQLancer {java_res['queries_executed']}q ({args.oracle})")
         extra_str = (" + " + " + ".join(extras)) if extras else ""
         summary = f"0 logic bugs across {tlp_checks} TLP + {norec_checks} NoREC{extra_str} checks"
         print("PASS:", summary)

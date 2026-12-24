@@ -6,6 +6,7 @@ import datetime
 import decimal
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -87,10 +88,16 @@ def test_psycopg_v3(dbname: str, table_am: str):
 
 def test_sqlalchemy_orm_and_migrations(dbname: str):
     params = h.get_conn_params(dbname)
+    q = {}
+    if params.get("hostaddr"):
+        q["hostaddr"] = params["hostaddr"]
+    if params.get("sslmode"):
+        q["sslmode"] = params["sslmode"]
     if params["host"].startswith("/"):
-        url = sa.URL.create("postgresql+psycopg", username=params["user"], password=params.get("password"), port=params["port"], database=dbname, query={"host": params["host"]})
+        q["host"] = params["host"]
+        url = sa.URL.create("postgresql+psycopg", username=params["user"], password=params.get("password"), port=params["port"], database=dbname, query=q)
     else:
-        url = sa.URL.create("postgresql+psycopg", username=params["user"], password=params.get("password"), host=params["host"], port=params["port"], database=dbname)
+        url = sa.URL.create("postgresql+psycopg", username=params["user"], password=params.get("password"), host=params["host"], port=params["port"], database=dbname, query=q or None)
 
     engine = create_engine(url)
     try:
@@ -202,6 +209,7 @@ def test_go_pgx(go_bin: str, dbname: str) -> str:
     if not (go_bin and os.path.isfile(go_bin) and os.access(go_bin, os.X_OK)):
         return "skipped (binary not built)"
     host = os.environ.get("PGHOST_TCP", os.environ.get("PGHOST", "127.0.0.1"))
+    sslmode = os.environ.get("PGSSLMODE", "").strip() or "prefer"
     port = os.environ.get("PGPORT", "5432")
     user = os.environ.get("PGUSER", "postgres")
     pw = os.environ.get("PGPASSWORD", "")
@@ -209,8 +217,11 @@ def test_go_pgx(go_bin: str, dbname: str) -> str:
         dsn = f"postgres://{user}@/{dbname}?host={host}&port={port}"
     else:
         auth = f"{user}:{pw}@" if pw else f"{user}@"
-        dsn = f"postgres://{auth}{host}:{port}/{dbname}?sslmode=disable"
-    proc = subprocess.run([go_bin, dsn], capture_output=True, text=True, timeout=60)
+        dsn = f"postgres://{auth}{host}:{port}/{dbname}?sslmode={sslmode}"
+    try:
+        proc = subprocess.run([go_bin, dsn], capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"go_pgx_test timed out after 60s connecting to {host}:{port}/{dbname}")
     if proc.returncode != 0:
         sock_host = os.environ.get("PGHOST", "")
         if sock_host.startswith("/") and sock_host != host:
@@ -249,9 +260,10 @@ def main() -> int:
             results[name] = r if r is not None else "PASS"
             print(f"[PASS] {name}: {results[name]}")
         except Exception as exc:
-            results[name] = f"FAIL: {exc}"
-            failures.append(f"{name}: {exc}")
-            print(f"[FAIL] {name}: {exc}")
+            msg = re.sub(r"://([^:@/\s]+):[^@/\s]+@", r"://\1:***@", str(exc))
+            results[name] = f"FAIL: {msg}"
+            failures.append(f"{name}: {msg}")
+            print(f"[FAIL] {name}: {msg}")
 
     if failures:
         h.write_result(args.out, "08_drivers_orm_compat", "Layer 3: Drivers & Ecosystem", "FAIL", t0, failures[0], results)

@@ -3,6 +3,7 @@
 
 import argparse
 import csv
+import json
 import os
 import random
 import subprocess
@@ -32,12 +33,26 @@ def sample_postgres_rss_mb(dbname: str) -> float:
         return 0.0
 
 
+def sample_telemetry_hook(hook_cmd: str) -> dict:
+    """Invoke optional user-provided external telemetry command returning JSON (e.g. {'mem_mb': 420.5, 'cpu_pct': 35.0})."""
+    try:
+        p = subprocess.run(["bash", "-c", hook_cmd], capture_output=True, text=True, timeout=15)
+        if p.returncode == 0 and p.stdout.strip():
+            data = json.loads(p.stdout.strip().splitlines()[-1])
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
 def main() -> int:
     t0 = time.time()
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", required=True)
     ap.add_argument("--seconds", type=int, default=15)
     ap.add_argument("--telemetry", required=True)
+    ap.add_argument("--telemetry-hook", default="")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -130,7 +145,19 @@ def main() -> int:
             while time.time() < stop_at:
                 time.sleep(interval)
                 step += 1
-                rss = sample_postgres_rss_mb(args.db)
+                cpu_pct = 0.0
+                mem_source = "local_ps"
+                extra_json = ""
+                if args.telemetry_hook:
+                    hk = sample_telemetry_hook(args.telemetry_hook)
+                    rss = round(float(hk.get("mem_mb", 0.0) or 0.0), 2)
+                    cpu_pct = round(float(hk.get("cpu_pct", 0.0) or 0.0), 2)
+                    mem_source = "telemetry_hook"
+                    extra = {k: v for k, v in hk.items() if k not in ("mem_mb", "cpu_pct")}
+                    if extra:
+                        extra_json = json.dumps(extra, separators=(",", ":"))
+                else:
+                    rss = sample_postgres_rss_mb(args.db)
                 disk_bytes = 0
                 try:
                     if step % 2 == 0:
@@ -149,9 +176,12 @@ def main() -> int:
                     "elapsed_sec": round(time.time() - t0, 1),
                     "ops_cumulative": cur_ops,
                     "rss_mb": rss,
+                    "mem_source": mem_source,
+                    "cpu_pct": cpu_pct,
                     "disk_bytes": disk_bytes,
+                    "extra_json": extra_json,
                 })
-                print(f"[SOAK t={telemetry_rows[-1]['elapsed_sec']:5.1f}s] ops={cur_ops} rss={rss}MB disk={disk_bytes}B")
+                print(f"[SOAK t={telemetry_rows[-1]['elapsed_sec']:5.1f}s] ops={cur_ops} rss={rss}MB ({mem_source}) disk={disk_bytes}B")
         finally:
             c.close()
 
@@ -165,7 +195,7 @@ def main() -> int:
 
     os.makedirs(os.path.dirname(os.path.abspath(args.telemetry)), exist_ok=True)
     with open(args.telemetry, "w", newline="", encoding="utf-8") as cf:
-        w = csv.DictWriter(cf, fieldnames=["elapsed_sec", "ops_cumulative", "rss_mb", "disk_bytes"])
+        w = csv.DictWriter(cf, fieldnames=["elapsed_sec", "ops_cumulative", "rss_mb", "mem_source", "cpu_pct", "disk_bytes", "extra_json"])
         w.writeheader()
         w.writerows(telemetry_rows)
 

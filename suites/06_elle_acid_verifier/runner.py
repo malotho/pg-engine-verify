@@ -3,8 +3,10 @@
 
 import argparse
 import collections
+import json
 import os
 import random
+import subprocess
 import sys
 import threading
 import time
@@ -320,25 +322,248 @@ def run_elle_list_append(dbname: str, table_am: str, total_ops: int) -> dict:
     }
 
 
+def run_official_elle_cli(
+    dbname: str,
+    table_am: str,
+    java_bin: str,
+    elle_jar: str,
+    duration_sec: int,
+    workers: int,
+    num_keys: int,
+    chaos_hook: str,
+    chaos_interval: int,
+    artifact_dir: str,
+) -> dict:
+    """Run Jepsen-style list-append history against live server (optionally with --chaos-hook) and verify via official elle-cli."""
+    conn = h.connect(dbname, table_am=table_am, autocommit=True)
+    with conn.cursor() as cur:
+        cur.execute("DROP TABLE IF EXISTS elle_cli_lists")
+        cur.execute(f"CREATE TABLE elle_cli_lists (k INT PRIMARY KEY, vals INT[] NOT NULL DEFAULT '{{}}') USING {table_am}")
+        for k in range(num_keys):
+            cur.execute("INSERT INTO elle_cli_lists (k, vals) VALUES (%s, ARRAY[]::INT[])", (k,))
+    conn.close()
+
+    t_start = time.monotonic()
+    stop_at = t_start + duration_sec
+    lock = threading.Lock()
+    history = []
+    idx_ctr = [0]
+    val_ctr = [1]
+    stats = {"ok": 0, "fail": 0, "info": 0, "chaos_events": 0}
+    chaos_log = []
+
+    def record(ev: dict):
+        with lock:
+            ev["index"] = idx_ctr[0]
+            ev["time"] = int((time.monotonic() - t_start) * 1e9)
+            idx_ctr[0] += 1
+            history.append(ev)
+
+    def next_val() -> int:
+        with lock:
+            v = val_ctr[0]
+            val_ctr[0] += 1
+            return v
+
+    def worker(wid: int):
+        rng = random.Random(19000 + wid)
+        proc_id = wid
+        c = None
+        while time.monotonic() < stop_at:
+            if c is None or c.closed:
+                try:
+                    c = h.connect(dbname, autocommit=False)
+                    with c.cursor() as cur:
+                        cur.execute("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+                    c.commit()
+                except Exception:
+                    time.sleep(0.4)
+                    continue
+            n_ops = rng.randint(2, 4)
+            ops_spec = []
+            for _ in range(n_ops):
+                k = rng.randint(0, num_keys - 1)
+                if rng.random() < 0.45:
+                    ops_spec.append(("r", k, None))
+                else:
+                    ops_spec.append(("append", k, next_val()))
+            invoke_val = [[op, k, v] for op, k, v in ops_spec]
+            record({"type": "invoke", "f": "txn", "value": invoke_val, "process": proc_id})
+            done_val = []
+            try:
+                with c.cursor() as cur:
+                    for op, k, v in ops_spec:
+                        if op == "r":
+                            cur.execute("SELECT vals FROM elle_cli_lists WHERE k = %s", (k,))
+                            row = cur.fetchone()
+                            done_val.append(["r", k, list(row[0]) if row and row[0] is not None else []])
+                        else:
+                            cur.execute("UPDATE elle_cli_lists SET vals = array_append(vals, %s) WHERE k = %s", (v, k))
+                            done_val.append(["append", k, v])
+                c.commit()
+                record({"type": "ok", "f": "txn", "value": done_val, "process": proc_id})
+                with lock:
+                    stats["ok"] += 1
+            except psycopg.Error as exc:
+                sqlstate = getattr(exc, "sqlstate", "") or ""
+                if sqlstate in ("40001", "40P01", "25006", "57P01", "57P02", "57P03"):
+                    try:
+                        c.rollback()
+                    except Exception:
+                        try:
+                            c.close()
+                        except Exception:
+                            pass
+                        c = None
+                    record({"type": "fail", "f": "txn", "value": invoke_val, "process": proc_id, "error": sqlstate})
+                    with lock:
+                        stats["fail"] += 1
+                else:
+                    record({"type": "info", "f": "txn", "value": invoke_val, "process": proc_id, "error": str(exc)[:120]})
+                    with lock:
+                        stats["info"] += 1
+                    try:
+                        c.close()
+                    except Exception:
+                        pass
+                    c = None
+                    proc_id += workers
+                    time.sleep(0.4)
+            except Exception as exc:
+                record({"type": "info", "f": "txn", "value": invoke_val, "process": proc_id, "error": str(exc)[:120]})
+                with lock:
+                    stats["info"] += 1
+                try:
+                    if c:
+                        c.close()
+                except Exception:
+                    pass
+                c = None
+                proc_id += workers
+                time.sleep(0.4)
+        if c and not c.closed:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+    def nemesis():
+        round_no = 0
+        while time.monotonic() < stop_at - 12:
+            wait_s = 10 if round_no == 0 else chaos_interval
+            for _ in range(wait_s):
+                if time.monotonic() >= stop_at - 12:
+                    return
+                time.sleep(1)
+            round_no += 1
+            try:
+                p = subprocess.run(
+                    ["bash", "-c", f'{chaos_hook} fault {round_no}'],
+                    capture_output=True, text=True, timeout=180,
+                )
+                msg = (p.stdout or p.stderr or f"rc={p.returncode}").strip().splitlines()[-1]
+            except Exception as exc:
+                msg = f"hook-error: {exc}"
+            print(f"[Chaos-Hook] round={round_no}: {msg}")
+            chaos_log.append(msg)
+            with lock:
+                stats["chaos_events"] += 1
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(workers)]
+    if chaos_hook:
+        threads.append(threading.Thread(target=nemesis))
+
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    finally:
+        if chaos_hook:
+            subprocess.run(["bash", "-c", f"{chaos_hook} cleanup 0"], capture_output=True, text=True, timeout=180)
+
+    os.makedirs(artifact_dir, exist_ok=True)
+    hist_path = os.path.join(artifact_dir, "elle_history.json")
+    res_path = os.path.join(artifact_dir, "elle_result.txt")
+    with open(hist_path, "w", encoding="utf-8") as f:
+        json.dump(history, f)
+
+    proc = subprocess.run(
+        [java_bin, "-Xmx2g", "-jar", elle_jar, "-m", "list-append", "-f", "json", "-c", "serializable", "-v", "json", hist_path],
+        capture_output=True, text=True, timeout=300,
+    )
+    out_txt = (proc.stdout + "\n" + proc.stderr).strip()
+    with open(res_path, "w", encoding="utf-8") as f:
+        f.write(out_txt + "\n")
+
+    valid = False
+    try:
+        parsed = json.loads(proc.stdout.strip())
+        if isinstance(parsed, dict):
+            if "valid?" in parsed:
+                valid = bool(parsed["valid?"])
+            else:
+                vals = list(parsed.values())
+                valid = bool(vals) and all(isinstance(v, dict) and v.get("valid?") is True for v in vals)
+    except Exception:
+        valid = (proc.returncode == 0 and ('"valid?":true' in out_txt or '"valid?": true' in out_txt or ":valid? true" in out_txt))
+
+    anomalies = []
+    if stats["ok"] == 0:
+        anomalies.append("elle-cli recorded 0 committed transactions")
+    if not valid:
+        anomalies.append(f"Official elle-cli reported anomaly (rc={proc.returncode}): {out_txt[-300:]}")
+    return {
+        "ran": True,
+        "valid": valid,
+        "stats": stats,
+        "chaos_log": chaos_log,
+        "anomalies": anomalies,
+    }
+
+
 def main() -> int:
     t0 = time.time()
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--ops", type=int, default=80)
+    ap.add_argument("--elle-jar", default="")
+    ap.add_argument("--java-bin", default="")
+    ap.add_argument("--chaos-hook", default="")
+    ap.add_argument("--chaos-interval", type=int, default=30)
+    ap.add_argument("--elle-seconds", type=int, default=0)
+    ap.add_argument("--artifact-dir", default="")
     args = ap.parse_args()
 
     table_am = h.get_table_am()
-    bank = run_bank_conservation(args.db, table_am, max(15, args.ops // 2))
-    elle = run_elle_list_append(args.db, table_am, args.ops)
+    artifact_dir = args.artifact_dir or os.path.join(os.path.dirname(os.path.abspath(args.out)), "artifacts")
+    bank = run_bank_conservation(args.db, table_am, max(15, args.ops // 2)) if not args.chaos_hook else {"transfers_committed": 0, "audits_ok": 0, "anomalies": []}
+    elle = run_elle_list_append(args.db, table_am, args.ops) if not args.chaos_hook else {"committed_txs": 0, "graph_edges": 0, "serialization_retries": 0, "anomalies": []}
 
-    all_anomalies = bank["anomalies"] + elle["anomalies"]
+    cli_res = {"ran": False, "anomalies": [], "stats": {"ok": 0, "fail": 0, "info": 0, "chaos_events": 0}}
+    if args.elle_jar and args.java_bin and os.path.isfile(args.elle_jar) and os.path.isfile(args.java_bin):
+        dur = args.elle_seconds if args.elle_seconds > 0 else (90 if args.chaos_hook else 15)
+        cli_res = run_official_elle_cli(
+            args.db, table_am, args.java_bin, args.elle_jar, dur,
+            workers=6, num_keys=12, chaos_hook=args.chaos_hook,
+            chaos_interval=args.chaos_interval, artifact_dir=artifact_dir,
+        )
+    elif args.chaos_hook:
+        cli_res["anomalies"].append("--chaos-hook requires ELLE_CLI_JAR and JAVA_BIN (run setup_all.sh --with-endurance-tools)")
+
+    all_anomalies = bank["anomalies"] + elle["anomalies"] + cli_res["anomalies"]
     metrics = {
         "bank_transfers": bank["transfers_committed"],
         "bank_audits": bank["audits_ok"],
         "elle_committed_txs": elle["committed_txs"],
         "elle_edges": elle["graph_edges"],
         "elle_retries": elle["serialization_retries"],
+        "elle_cli_ran": bool(cli_res.get("ran", False)),
+        "elle_cli_ok_txs": cli_res["stats"]["ok"],
+        "elle_cli_fail_txs": cli_res["stats"]["fail"],
+        "elle_cli_info_txs": cli_res["stats"]["info"],
+        "chaos_events": cli_res["stats"]["chaos_events"],
         "anomalies": len(all_anomalies),
     }
 
@@ -348,10 +573,18 @@ def main() -> int:
         h.write_result(args.out, "06_elle_acid_verifier", "Layer 2: ACID & Crash Safety", "FAIL", t0, all_anomalies[0], metrics)
         return 1
 
-    summary = (
-        f"0 ACID anomalies: {bank['transfers_committed']} bank transfers ({bank['audits_ok']} audits) + "
-        f"{elle['committed_txs']} SERIALIZABLE Elle txs ({elle['graph_edges']} ww/wr/rw edges, acyclic)"
-    )
+    if args.chaos_hook:
+        summary = (
+            f"0 ACID anomalies under live chaos: official jepsen-io/elle verified "
+            f"{cli_res['stats']['ok']} committed txns across {cli_res['stats']['chaos_events']} fault rounds as SERIALIZABLE"
+        )
+    else:
+        summary = (
+            f"0 ACID anomalies: {bank['transfers_committed']} bank transfers ({bank['audits_ok']} audits) + "
+            f"{elle['committed_txs']} SERIALIZABLE Elle txs ({elle['graph_edges']} ww/wr/rw edges, acyclic)"
+        )
+        if cli_res.get("ran"):
+            summary += f" + official elle-cli ({cli_res['stats']['ok']} txns valid)"
     print("PASS:", summary)
     h.write_result(args.out, "06_elle_acid_verifier", "Layer 2: ACID & Crash Safety", "PASS", t0, summary, metrics)
     return 0

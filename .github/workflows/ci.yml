@@ -10,7 +10,7 @@ on:
 jobs:
   e2e-verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -30,12 +30,14 @@ jobs:
       - name: Provision verification suite
         run: ./setup_all.sh
 
-      - name: Run all 18 suites against isolated local PostgreSQL
+      - name: Run all core suites against isolated local PostgreSQL
         run: |
           ./run_all.sh \
             --start-local-pg \
             --table-am heap \
             --alt-guc "enable_indexscan=off" \
+            --engine-name "PostgreSQL" \
+            --hardware-info "ubuntu-latest" \
             --profile all \
             --quick
 
@@ -47,5 +49,6 @@ jobs:
           path: |
             results/latest/report.md
             results/latest/summary.json
+            results/latest/suites/
             results/latest/artifacts/
             results/latest/logs/

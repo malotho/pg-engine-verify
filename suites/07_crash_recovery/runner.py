@@ -54,7 +54,15 @@ def kill_postmaster_and_children(pgdata: str) -> int:
 
 
 def connect_local(sockdir: str, port: int, dbname: str = "postgres", autocommit: bool = False):
-    return psycopg.connect(host=sockdir, port=port, user="postgres", dbname=dbname, autocommit=autocommit)
+    # Clear remote PGHOSTADDR/PGSSLMODE/PGPASSWORD inherited from target env so libpq uses the local Unix socket.
+    saved = {}
+    for k in ("PGHOST", "PGHOSTADDR", "PGSSLMODE", "PGPASSWORD", "PGPORT", "PGUSER"):
+        if k in os.environ:
+            saved[k] = os.environ.pop(k)
+    try:
+        return psycopg.connect(host=sockdir, port=port, user="postgres", dbname=dbname, autocommit=autocommit)
+    finally:
+        os.environ.update(saved)
 
 
 def start_cluster(pg_bin: str, pgdata: str, logfile: str):
@@ -292,7 +300,10 @@ def main() -> int:
                 cmd.extend(["-i", "public.*crash_ledger*", "--parent-check", "--rootdescend", "postgres"])
             else:
                 cmd.extend(["-t", "public.crash_ledger", "--parent-check", "--rootdescend", "postgres"])
-            proc = subprocess.run(cmd, capture_output=True, text=True)
+            amc_env = os.environ.copy()
+            for k in ("PGHOST", "PGHOSTADDR", "PGSSLMODE", "PGPASSWORD", "PGPORT", "PGUSER"):
+                amc_env.pop(k, None)
+            proc = subprocess.run(cmd, env=amc_env, capture_output=True, text=True)
             if proc.returncode == 0:
                 amcheck_note = "pg_amcheck clean (0 corruptions) + REINDEX parity"
             else:

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Master End-to-End Test Orchestrator for PostgreSQL & Custom Table Access Methods.
-# Runs any profile (pr, nightly, release, soak, all) or custom subset of the 18 suites,
-# collects structured JSON + logs, and produces a unified Markdown scorecard.
+# Supports both monolithic profiles (pr, nightly, release, soak, all) AND independent tracks
+# (sql, acid, bench, fuzz, soak, chaos, storage, all-public) with structured JSON/MD/CSV outputs.
 
 set -euo pipefail
 
@@ -15,7 +15,8 @@ if [[ -f "${SCRIPT_DIR}/config.env" ]]; then
     source "${SCRIPT_DIR}/config.env"
 fi
 
-PROFILE="pr"
+PROFILE=""
+TRACK_FILTER=""
 SUITE_FILTER=""
 START_LOCAL_PG=0
 QUICK_MODE=0
@@ -32,6 +33,12 @@ CONTINUE_ON_ERROR=1
 CLICKBENCH_FULL=0
 POSTGRESBENCH_FULL=0
 SOAK_SECONDS_OVERRIDE=""
+SOAK_HOURS_OVERRIDE=""
+ENGINE_NAME="${ENGINE_NAME:-}"
+ENGINE_COMMIT="${ENGINE_COMMIT:-}"
+RUN_LABEL="${RUN_LABEL:-}"
+HARDWARE_INFO="${HARDWARE_INFO:-}"
+ENVIRONMENT_INFO="${ENVIRONMENT_INFO:-}"
 
 ALL_SUITES=(
     "01_sqllogictest"
@@ -52,8 +59,13 @@ ALL_SUITES=(
     "16_htap_tpcch"
     "17_ops_chaos"
     "18_soak"
+    "19_benchbase"
+    "20_hammerdb"
+    "21_fs_storage_torture"
 )
 
+# Original 18 suites kept as default `all` profile for full backward compatibility
+CORE_18_SUITES=("${ALL_SUITES[@]:0:18}")
 PR_SUITES=(
     "01_sqllogictest"
     "02_pg_regress_isolation"
@@ -69,19 +81,26 @@ PR_SUITES=(
     "16_htap_tpcch"
 )
 
-NIGHTLY_SUITES=("${ALL_SUITES[@]}")
-RELEASE_SUITES=("${ALL_SUITES[@]}")
-SOAK_SUITES=("17_ops_chaos" "18_soak")
+# Independent tracks (can run and publish separately or concurrently)
+TRACK_SQL=("01_sqllogictest" "02_pg_regress_isolation" "04_sqlsmith_fuzz" "08_drivers_orm_compat")
+TRACK_ACID=("05_hermitage_isolation" "06_elle_acid_verifier" "07_crash_recovery")
+TRACK_BENCH=("09_tpcc_oltp" "10_pgbench_postgresbench" "11_ycsb_sysbench" "12_tpch_analytics" "13_tpcds_analytics" "14_job_imdb" "15_clickbench" "16_htap_tpcch")
+TRACK_FUZZ=("03_sqlancer_fuzz")
+TRACK_SOAK=("17_ops_chaos" "18_soak" "19_benchbase" "20_hammerdb")
+TRACK_CHAOS=("06_elle_acid_verifier")
+TRACK_STORAGE=("21_fs_storage_torture")
 
 usage() {
     cat <<EOF
 Usage: $0 [options]
 
-Profiles & Selection:
-  --profile <name>         pr | nightly | release | soak | all  (default: pr)
-  --suite <csv>            Comma-separated suite IDs (overrides --profile)
-  --list-suites            List all 18 suites and exit
-  --quick                  Fast smoke scale across all selected suites (~1-2 min for all 18)
+Tracks, Profiles & Selection:
+  --track <csv>            Independent track(s): sql | acid | bench | fuzz | soak | chaos | storage | all-public
+  --profile <name>         pr | nightly | release | soak | all (default: pr when --track/--suite omitted)
+  --suite <csv>            Comma-separated suite IDs (overrides --track/--profile)
+  --list-suites            List all 21 suites and exit
+  --list-tracks            List all 7 independent tracks and exit
+  --quick                  Fast smoke scale across selected suites
 
 Target Server & Engine Hooks:
   --start-local-pg         Spin up an isolated local PostgreSQL cluster and tear it down on exit
@@ -98,9 +117,35 @@ Target Server & Engine Hooks:
   --local-port <port>      Port for --start-local-pg (default: 55432)
   --keep-local-pgdata      Do not delete temporary local PGDATA after run
 
-Workload Overrides:
+Endurance, Fuzz, Chaos & Storage Hooks:
   --soak-seconds <N>       Override soak duration in seconds
-  --clickbench-full        Run full 100M-row ClickBench dataset (requires ~200GB disk)
+  --soak-hours <X>         Override soak duration in hours (supports decimals, e.g. 0.5, 4, 12)
+  --sqlancer-java          Enable upstream Java SQLancer in 03_sqlancer_fuzz (auto-on for --track fuzz)
+  --sqlancer-oracle <O>    QUERY_PARTITIONING | NOREC | PQS (default: QUERY_PARTITIONING)
+  --sqlancer-threads <N>   Java SQLancer threads (default: 2)
+  --sqlancer-seconds <N>   Java SQLancer timeout in seconds
+  --chaos-hook <cmd>       External fault-injection command invoked as "<cmd> fault <round>" / "<cmd> cleanup 0"
+  --chaos-interval <N>     Seconds between chaos fault rounds (default: 30)
+  --chaos-seconds <N>      Duration of chaos Elle run in seconds (default: 90)
+  --telemetry-hook <cmd>   External telemetry command returning JSON {"mem_mb": ..., "cpu_pct": ...}
+  --benchbase-benchmark <B> BenchBase workload: tpcc|ycsb|smallbank|wikipedia|seats (default: tpcc)
+  --benchbase-scale <N>    BenchBase scale factor (default: 2)
+  --benchbase-terminals <N> BenchBase terminals (default: 4)
+  --benchbase-seconds <N>  BenchBase execute seconds
+  --hammerdb-warehouses <N> HammerDB TPROC-C warehouses (default: 2)
+  --hammerdb-vusers <N>    HammerDB virtual users (default: 4)
+  --hammerdb-minutes <N>   HammerDB timed run minutes
+  --hammerdb-rampup <N>    HammerDB ramp-up minutes (default: 0)
+  --fs-dir <path>          Scratch directory for 21_fs_storage_torture (fio/fsx/fsstress)
+  --storage-exec-prefix <cmd> Optional command prefix for remote FS torture (e.g. "ssh user@host")
+
+Report Metadata:
+  --engine-name <name>     Engine label for scorecards (e.g. PostgreSQL, MyEngine)
+  --engine-commit <sha>    Commit SHA or version tag under test
+  --run-label <label>      Human-readable run label
+  --hardware-info <text>   Hardware description for Fair Comparison disclosure
+  --environment-info <txt> Target environment description
+  --clickbench-full        Run full 100M-row ClickBench dataset
   --postgresbench-full     Run full upstream ClickHouse/PostgresBench
   --fail-fast              Stop immediately on first failing suite
   -h, --help               Show this help
@@ -109,49 +154,116 @@ EOF
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --profile)            PROFILE="$2"; shift 2 ;;
-        --suite)              SUITE_FILTER="$2"; shift 2 ;;
-        --list-suites)        printf "%s\n" "${ALL_SUITES[@]}"; exit 0 ;;
-        --quick)              QUICK_MODE=1; shift ;;
-        --start-local-pg)     START_LOCAL_PG=1; shift ;;
-        --pg-bin)             PG_BIN_DIR="$2"; shift 2 ;;
-        --pg-src)             PG_SRC_DIR="$2"; shift 2 ;;
-        --pg-build)           PG_BUILD_DIR="$2"; shift 2 ;;
-        --table-am)           TABLE_AM="$2"; shift 2 ;;
-        --reference-am)       REFERENCE_AM="$2"; shift 2 ;;
-        --preload-libs)       PG_PRELOAD_LIBS="$2"; shift 2 ;;
-        --extension)          PG_EXTENSIONS="$2"; shift 2 ;;
-        --alt-guc)            DIFF_ALT_GUC="$2"; shift 2 ;;
-        --maintenance-sql)    MAINTENANCE_SQL="$2"; shift 2 ;;
-        --disk-size-sql)      DISK_SIZE_SQL="$2"; shift 2 ;;
-        --local-port)         LOCAL_PGPORT="$2"; shift 2 ;;
-        --keep-local-pgdata)  KEEP_LOCAL_PGDATA=1; shift ;;
-        --soak-seconds)       SOAK_SECONDS_OVERRIDE="$2"; shift 2 ;;
-        --clickbench-full)    CLICKBENCH_FULL=1; shift ;;
-        --postgresbench-full) POSTGRESBENCH_FULL=1; shift ;;
-        --fail-fast)          CONTINUE_ON_ERROR=0; shift ;;
-        -h|--help)            usage; exit 0 ;;
-        *)                    log_err "Unknown option: $1"; usage; exit 1 ;;
+        --track)               TRACK_FILTER="$2"; shift 2 ;;
+        --profile)             PROFILE="$2"; shift 2 ;;
+        --suite)               SUITE_FILTER="$2"; shift 2 ;;
+        --list-suites)         printf "%s\n" "${ALL_SUITES[@]}"; exit 0 ;;
+        --list-tracks)         printf "%s\n" sql acid bench fuzz soak chaos storage all-public; exit 0 ;;
+        --quick)               QUICK_MODE=1; shift ;;
+        --start-local-pg)      START_LOCAL_PG=1; shift ;;
+        --pg-bin)              PG_BIN_DIR="$2"; shift 2 ;;
+        --pg-src)              PG_SRC_DIR="$2"; shift 2 ;;
+        --pg-build)            PG_BUILD_DIR="$2"; shift 2 ;;
+        --table-am)            TABLE_AM="$2"; shift 2 ;;
+        --reference-am)        REFERENCE_AM="$2"; shift 2 ;;
+        --preload-libs)        PG_PRELOAD_LIBS="$2"; shift 2 ;;
+        --extension)           PG_EXTENSIONS="$2"; shift 2 ;;
+        --alt-guc)             DIFF_ALT_GUC="$2"; shift 2 ;;
+        --maintenance-sql)     MAINTENANCE_SQL="$2"; shift 2 ;;
+        --disk-size-sql)       DISK_SIZE_SQL="$2"; shift 2 ;;
+        --local-port)          LOCAL_PGPORT="$2"; shift 2 ;;
+        --keep-local-pgdata)   KEEP_LOCAL_PGDATA=1; shift ;;
+        --soak-seconds)        SOAK_SECONDS_OVERRIDE="$2"; shift 2 ;;
+        --soak-hours)          SOAK_HOURS_OVERRIDE="$2"; shift 2 ;;
+        --sqlancer-java)       export SQLANCER_JAVA=1; shift ;;
+        --sqlancer-oracle)     export SQLANCER_ORACLE="$2"; shift 2 ;;
+        --sqlancer-threads)    export SQLANCER_THREADS="$2"; shift 2 ;;
+        --sqlancer-seconds)    export SQLANCER_SECONDS="$2"; shift 2 ;;
+        --chaos-hook)          export CHAOS_HOOK="$2"; shift 2 ;;
+        --chaos-interval)      export CHAOS_INTERVAL="$2"; shift 2 ;;
+        --chaos-seconds)       export CHAOS_SECONDS="$2"; shift 2 ;;
+        --telemetry-hook)      export TELEMETRY_HOOK="$2"; shift 2 ;;
+        --benchbase-benchmark) export BENCHBASE_BENCHMARK="$2"; shift 2 ;;
+        --benchbase-scale)     export BENCHBASE_SCALE="$2"; shift 2 ;;
+        --benchbase-terminals) export BENCHBASE_TERMINALS="$2"; shift 2 ;;
+        --benchbase-seconds)   export BENCHBASE_SECONDS="$2"; shift 2 ;;
+        --hammerdb-warehouses) export HAMMERDB_WAREHOUSES="$2"; shift 2 ;;
+        --hammerdb-vusers)     export HAMMERDB_VUSERS="$2"; shift 2 ;;
+        --hammerdb-minutes)    export HAMMERDB_MINUTES="$2"; shift 2 ;;
+        --hammerdb-rampup)     export HAMMERDB_RAMPUP="$2"; shift 2 ;;
+        --fs-dir)              export FS_TORTURE_DIR="$2"; shift 2 ;;
+        --storage-exec-prefix) export STORAGE_EXEC_PREFIX="$2"; shift 2 ;;
+        --engine-name)         ENGINE_NAME="$2"; shift 2 ;;
+        --engine-commit)       ENGINE_COMMIT="$2"; shift 2 ;;
+        --run-label)           RUN_LABEL="$2"; shift 2 ;;
+        --hardware-info)       HARDWARE_INFO="$2"; shift 2 ;;
+        --environment-info)    ENVIRONMENT_INFO="$2"; shift 2 ;;
+        --clickbench-full)     CLICKBENCH_FULL=1; shift ;;
+        --postgresbench-full)  POSTGRESBENCH_FULL=1; shift ;;
+        --fail-fast)           CONTINUE_ON_ERROR=0; shift ;;
+        -h|--help)             usage; exit 0 ;;
+        *)                     log_err "Unknown option: $1"; usage; exit 1 ;;
     esac
 done
 
 auto_detect_pg_paths
+export E2E_PYTHON
+E2E_PYTHON="$(pick_python)"
+
+if [[ -n "${SOAK_HOURS_OVERRIDE}" && -z "${SOAK_SECONDS_OVERRIDE}" ]]; then
+    SOAK_SECONDS_OVERRIDE="$("${E2E_PYTHON}" -c "print(max(15, int(round(float('${SOAK_HOURS_OVERRIDE}') * 3600))))")"
+fi
+
+append_unique_suites() {
+    local cand exists
+    for cand in "$@"; do
+        exists=0
+        for s in "${SELECTED_SUITES[@]:-}"; do
+            [[ "$s" == "$cand" ]] && { exists=1; break; }
+        done
+        [[ "${exists}" -eq 0 ]] && SELECTED_SUITES+=("$cand")
+    done
+}
 
 SELECTED_SUITES=()
+TRACK_NAME=""
 if [[ -n "${SUITE_FILTER}" ]]; then
     IFS=',' read -r -a SELECTED_SUITES <<< "${SUITE_FILTER}"
+    TRACK_NAME="custom"
+    [[ -z "${PROFILE}" ]] && PROFILE="custom"
+elif [[ -n "${TRACK_FILTER}" ]]; then
+    TRACK_NAME="${TRACK_FILTER}"
+    [[ -z "${PROFILE}" ]] && PROFILE="track"
+    IFS=',' read -r -a req_tracks <<< "${TRACK_FILTER}"
+    for tk in "${req_tracks[@]}"; do
+        case "${tk}" in
+            sql)        append_unique_suites "${TRACK_SQL[@]}" ;;
+            acid)       append_unique_suites "${TRACK_ACID[@]}" ;;
+            bench)      append_unique_suites "${TRACK_BENCH[@]}" ;;
+            fuzz)       append_unique_suites "${TRACK_FUZZ[@]}"
+                        [[ -n "${SQLANCER_JAR:-}" && -n "${JAVA_BIN:-}" ]] && export SQLANCER_JAVA="${SQLANCER_JAVA:-1}" ;;
+            soak)       append_unique_suites "${TRACK_SOAK[@]}" ;;
+            chaos)      append_unique_suites "${TRACK_CHAOS[@]}" ;;
+            storage)    append_unique_suites "${TRACK_STORAGE[@]}" ;;
+            all-public) append_unique_suites "${TRACK_SQL[@]}" "${TRACK_ACID[@]}" "${TRACK_BENCH[@]}" "${TRACK_FUZZ[@]}" "${TRACK_SOAK[@]}" ;;
+            *)          log_err "Unknown track: ${tk}"; exit 1 ;;
+        esac
+    done
 else
+    [[ -z "${PROFILE}" ]] && PROFILE="pr"
+    TRACK_NAME="${PROFILE}"
     case "${PROFILE}" in
         pr)      SELECTED_SUITES=("${PR_SUITES[@]}") ;;
-        nightly) SELECTED_SUITES=("${NIGHTLY_SUITES[@]}") ;;
-        release) SELECTED_SUITES=("${RELEASE_SUITES[@]}") ;;
-        soak)    SELECTED_SUITES=("${SOAK_SUITES[@]}") ;;
-        all)     SELECTED_SUITES=("${ALL_SUITES[@]}") ;;
+        nightly) SELECTED_SUITES=("${CORE_18_SUITES[@]}") ;;
+        release) SELECTED_SUITES=("${CORE_18_SUITES[@]}") ;;
+        soak)    SELECTED_SUITES=("${TRACK_SOAK[@]}") ;;
+        all)     SELECTED_SUITES=("${CORE_18_SUITES[@]}") ;;
         *)       log_err "Unknown profile: ${PROFILE}"; exit 1 ;;
     esac
 fi
 
-RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)_${TABLE_AM}_${PROFILE}"
+RUN_TAG="${TRACK_NAME//,/-}"
+RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)_${TABLE_AM}_${RUN_TAG}"
 RUN_DIR="${SUITE_ROOT}/results/${RUN_ID}"
 mkdir -p "${RUN_DIR}/logs" "${RUN_DIR}/suites" "${RUN_DIR}/artifacts"
 
@@ -174,6 +286,8 @@ if [[ "${QUICK_MODE}" -eq 1 ]]; then
     export CLICKBENCH_ROWS="${CLICKBENCH_ROWS:-5000}"
     export HTAP_DURATION="${HTAP_DURATION:-10}"
     export SOAK_SECONDS="${SOAK_SECONDS_OVERRIDE:-15}"
+    export SQLANCER_SECONDS="${SQLANCER_SECONDS:-30}"
+    export CHAOS_SECONDS="${CHAOS_SECONDS:-45}"
     export PG_REGRESS_MODE="${PG_REGRESS_MODE:-quick}"
 elif [[ "${PROFILE}" == "release" ]]; then
     export E2E_QUICK=0
@@ -194,6 +308,8 @@ elif [[ "${PROFILE}" == "release" ]]; then
     export CLICKBENCH_ROWS="${CLICKBENCH_ROWS:-100000}"
     export HTAP_DURATION="${HTAP_DURATION:-60}"
     export SOAK_SECONDS="${SOAK_SECONDS_OVERRIDE:-3600}"
+    export SQLANCER_SECONDS="${SQLANCER_SECONDS:-600}"
+    export CHAOS_SECONDS="${CHAOS_SECONDS:-300}"
     export PG_REGRESS_MODE="${PG_REGRESS_MODE:-full}"
 else
     export E2E_QUICK=0
@@ -214,13 +330,13 @@ else
     export CLICKBENCH_ROWS="${CLICKBENCH_ROWS:-20000}"
     export HTAP_DURATION="${HTAP_DURATION:-20}"
     export SOAK_SECONDS="${SOAK_SECONDS_OVERRIDE:-60}"
+    export SQLANCER_SECONDS="${SQLANCER_SECONDS:-120}"
+    export CHAOS_SECONDS="${CHAOS_SECONDS:-90}"
     export PG_REGRESS_MODE="${PG_REGRESS_MODE:-standard}"
 fi
 
 export TABLE_AM REFERENCE_AM PG_PRELOAD_LIBS PG_EXTENSIONS DIFF_ALT_GUC MAINTENANCE_SQL DISK_SIZE_SQL
 export PROFILE RUN_DIR CLICKBENCH_FULL POSTGRESBENCH_FULL LOCAL_PGPORT
-export E2E_PYTHON
-E2E_PYTHON="$(pick_python)"
 
 LOCAL_TMP_ROOT=""
 LOCAL_PGDATA=""
@@ -236,30 +352,34 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 log_head "pg-engine-verify Run — ${RUN_ID}"
-log_info "Profile=${PROFILE} | Quick=${QUICK_MODE} | TableAM=${TABLE_AM} (ref=${REFERENCE_AM}) | Suites=${#SELECTED_SUITES[@]}"
+log_info "Track=${TRACK_NAME} | Profile=${PROFILE} | Quick=${QUICK_MODE} | TableAM=${TABLE_AM} (ref=${REFERENCE_AM}) | Suites=${#SELECTED_SUITES[@]}"
 log_info "Results directory: ${RUN_DIR}"
 
-if [[ "${START_LOCAL_PG}" -eq 1 ]]; then
+SERVER_VERSION="storage-only"
+if [[ "${TRACK_NAME}" == "storage" ]]; then
+    log_info "Storage-only track selected; skipping PostgreSQL connectivity check."
+elif [[ "${START_LOCAL_PG}" -eq 1 ]]; then
     LOCAL_TMP_ROOT="$(mktemp -d /tmp/pg_engine_verify_cluster.XXXXXX)"
     LOCAL_PGDATA="${LOCAL_TMP_ROOT}/pgdata"
     LOCAL_SOCK="${LOCAL_TMP_ROOT}/sock"
     start_local_pg_cluster "${LOCAL_PGDATA}" "${LOCAL_SOCK}" "${LOCAL_PGPORT}" "${TABLE_AM}" "${RUN_DIR}/logs/local_postgres.log"
     export PGHOST_TCP="127.0.0.1"
+    SERVER_VERSION="$(psql_exec postgres -At -c "SELECT version();" 2>/dev/null | head -n 1 || echo "unreachable")"
 else
     export PGHOST="${PGHOST:-127.0.0.1}"
     export PGPORT="${PGPORT:-5432}"
     export PGUSER="${PGUSER:-postgres}"
     export PGDATABASE="${PGDATABASE:-postgres}"
     export PGHOST_TCP="${PGHOST}"
-    log_info "Connecting to target server ${PGUSER}@${PGHOST}:${PGPORT}/${PGDATABASE}..."
+    log_info "Connecting to target server ${PGUSER}@${PGHOST}:${PGPORT}/${PGDATABASE} (hostaddr=${PGHOSTADDR:-direct}, sslmode=${PGSSLMODE:-default})..."
+    SERVER_VERSION="$(psql_exec postgres -At -c "SELECT version();" 2>/dev/null | head -n 1 || echo "unreachable")"
 fi
 
-SERVER_VERSION="$(psql_exec postgres -At -c "SELECT version();" 2>/dev/null | head -n 1 || echo "unreachable")"
 if [[ "${SERVER_VERSION}" == "unreachable" ]]; then
     log_err "Could not connect to PostgreSQL at ${PGHOST}:${PGPORT} as ${PGUSER}."
     exit 1
 fi
-log_ok "Connected: ${SERVER_VERSION%%,*}"
+log_ok "Target: ${SERVER_VERSION%%,*}"
 
 ANY_FAILED=0
 
@@ -313,10 +433,16 @@ log_head "Generating Unified Scorecard"
 REPORT_ARGS=(
     --run-dir "${RUN_DIR}"
     --profile "${PROFILE}"
+    --track "${TRACK_NAME}"
     --table-am "${TABLE_AM}"
     --reference-am "${REFERENCE_AM}"
     --server-version "${SERVER_VERSION%%,*}"
 )
+[[ -n "${ENGINE_NAME}" ]] && REPORT_ARGS+=(--engine-name "${ENGINE_NAME}")
+[[ -n "${ENGINE_COMMIT}" ]] && REPORT_ARGS+=(--engine-commit "${ENGINE_COMMIT}")
+[[ -n "${RUN_LABEL}" ]] && REPORT_ARGS+=(--run-label "${RUN_LABEL}")
+[[ -n "${HARDWARE_INFO}" ]] && REPORT_ARGS+=(--hardware-info "${HARDWARE_INFO}")
+[[ -n "${ENVIRONMENT_INFO}" ]] && REPORT_ARGS+=(--environment-info "${ENVIRONMENT_INFO}")
 [[ "${QUICK_MODE}" -eq 1 ]] && REPORT_ARGS+=(--quick)
 
 set +e
