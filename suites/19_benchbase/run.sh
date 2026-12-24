@@ -79,20 +79,62 @@ if works is not None:
 tree.write(dst, encoding="utf-8", xml_declaration=True)
 PY
 
-log_info "Running CMU BenchBase (${BENCHMARK}, scale=${SCALE}, terminals=${TERMINALS}, ${SECONDS_RUN}s, warmup=${WARMUP_SEC}s, table_am=${TABLE_AM})..."
+BB_TIMEOUT="${BENCHBASE_TIMEOUT:-$(( SECONDS_RUN * 10 + 300 ))}"
+log_info "Running CMU BenchBase (${BENCHMARK}, scale=${SCALE}, terminals=${TERMINALS}, ${SECONDS_RUN}s, warmup=${WARMUP_SEC}s, timeout=${BB_TIMEOUT}s, table_am=${TABLE_AM})..."
 set +e
-(cd "${BENCHBASE_DIR}" && "${JAVA_LATEST_BIN}" -Xmx2g "${HOSTS_FLAG[@]}" -jar benchbase.jar \
-    -b "${BENCHMARK}" \
-    -c "${GEN_CFG}" \
-    --create=true --load=true --execute=true \
-    -s 10 \
-    -d "${ART_DIR}") 2>&1 | tee "${ART_DIR}/benchbase_${BENCHMARK}.log"
-bb_rc=${PIPESTATUS[0]}
+"${E2E_PYTHON}" - "${BENCHBASE_DIR}" "${JAVA_LATEST_BIN}" "${BENCHMARK}" "${GEN_CFG}" "${ART_DIR}" "${ART_DIR}/benchbase_${BENCHMARK}.log" "${BB_TIMEOUT}" ${HOSTS_FLAG[@]+"${HOSTS_FLAG[@]}"} <<'PY'
+import subprocess, sys
+bb_dir, java_bin, bm, cfg, art_dir, log_path, timeout_s = sys.argv[1:8]
+hosts_flags = sys.argv[8:]
+cmd = [java_bin, "-Xmx2g", *hosts_flags, "-jar", "benchbase.jar",
+       "-b", bm, "-c", cfg, "--create=true", "--load=true", "--execute=true",
+       "-s", "10", "-d", art_dir]
+with open(log_path, "w", encoding="utf-8") as lf:
+    try:
+        proc = subprocess.Popen(cmd, cwd=bb_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert proc.stdout is not None
+        import selectors, time
+        sel = selectors.DefaultSelector()
+        sel.register(proc.stdout, selectors.EVENT_READ)
+        deadline = time.time() + float(timeout_s)
+        timed_out = False
+        while True:
+            rem = deadline - time.time()
+            if rem <= 0:
+                timed_out = True
+                proc.kill()
+                break
+            events = sel.select(timeout=min(1.0, rem))
+            if events:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                lf.write(line)
+                lf.flush()
+            elif proc.poll() is not None:
+                break
+        rc = proc.wait(timeout=10)
+        if timed_out:
+            msg = f"\n[TIMEOUT] BenchBase ({bm}) exceeded {timeout_s}s and was terminated.\n"
+            sys.stdout.write(msg); lf.write(msg)
+            sys.exit(124)
+        sys.exit(rc)
+    except Exception as exc:
+        lf.write(f"\n[ERR] {exc}\n")
+        sys.exit(1)
+PY
+bb_rc=$?
 set -e
 
 if [[ "${bb_rc}" -ne 0 ]]; then
+    REASON="BenchBase (${BENCHMARK}) exited ${bb_rc}"
+    if [[ "${bb_rc}" -eq 124 ]]; then
+        REASON="BenchBase (${BENCHMARK}) timed out after ${BB_TIMEOUT}s during load/execute"
+    fi
     write_suite_result "${OUT_JSON}" "19_benchbase" "Layer 4: OLTP Workloads" "FAIL" "$("${E2E_PYTHON}" -c "import time; print(round(time.time()-${T0},3))")" \
-        "BenchBase (${BENCHMARK}) exited ${bb_rc}" "{\"benchmark\":\"${BENCHMARK}\",\"rc\":${bb_rc}}"
+        "${REASON}" "{\"benchmark\":\"${BENCHMARK}\",\"rc\":${bb_rc},\"timeout_sec\":${BB_TIMEOUT}}"
     exit 1
 fi
 
