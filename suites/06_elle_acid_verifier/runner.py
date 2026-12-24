@@ -349,7 +349,7 @@ def run_official_elle_cli(
     history = []
     idx_ctr = [0]
     val_ctr = [1]
-    stats = {"ok": 0, "fail": 0, "info": 0, "chaos_events": 0}
+    stats = {"ok": 0, "fail": 0, "info": 0, "chaos_events": 0, "chaos_succeeded": 0, "chaos_failed": 0}
     chaos_log = []
 
     def record(ev: dict):
@@ -406,7 +406,7 @@ def run_official_elle_cli(
                     stats["ok"] += 1
             except psycopg.Error as exc:
                 sqlstate = getattr(exc, "sqlstate", "") or ""
-                if sqlstate in ("40001", "40P01", "25006", "57P01", "57P02", "57P03"):
+                if sqlstate in ("40001", "40P01", "25006"):
                     try:
                         c.rollback()
                     except Exception:
@@ -419,7 +419,8 @@ def run_official_elle_cli(
                     with lock:
                         stats["fail"] += 1
                 else:
-                    record({"type": "info", "f": "txn", "value": invoke_val, "process": proc_id, "error": str(exc)[:120]})
+                    # Shutdown/failover codes (57P01/57P02/57P03) and drops have indeterminate commit status -> :info
+                    record({"type": "info", "f": "txn", "value": invoke_val, "process": proc_id, "error": sqlstate or str(exc)[:120]})
                     with lock:
                         stats["info"] += 1
                     try:
@@ -456,18 +457,25 @@ def run_official_elle_cli(
                     return
                 time.sleep(1)
             round_no += 1
+            ok = False
             try:
-                p = subprocess.run(
-                    ["bash", "-c", f'{chaos_hook} fault {round_no}'],
-                    capture_output=True, text=True, timeout=180,
-                )
-                msg = (p.stdout or p.stderr or f"rc={p.returncode}").strip().splitlines()[-1]
+                import shlex
+                hook_cmd = shlex.split(chaos_hook) + ["fault", str(round_no)]
+                p = subprocess.run(hook_cmd, capture_output=True, text=True, timeout=180)
+                lines = (p.stdout or p.stderr or "").strip().splitlines()
+                tail = lines[-1] if lines else f"rc={p.returncode}"
+                ok = (p.returncode == 0)
+                msg = tail if ok else f"FAIL(rc={p.returncode}): {tail}"
             except Exception as exc:
                 msg = f"hook-error: {exc}"
             print(f"[Chaos-Hook] round={round_no}: {msg}")
             chaos_log.append(msg)
             with lock:
                 stats["chaos_events"] += 1
+                if ok:
+                    stats["chaos_succeeded"] += 1
+                else:
+                    stats["chaos_failed"] += 1
 
     threads = [threading.Thread(target=worker, args=(i,)) for i in range(workers)]
     if chaos_hook:
@@ -480,7 +488,8 @@ def run_official_elle_cli(
             t.join()
     finally:
         if chaos_hook:
-            subprocess.run(["bash", "-c", f"{chaos_hook} cleanup 0"], capture_output=True, text=True, timeout=180)
+            import shlex
+            subprocess.run(shlex.split(chaos_hook) + ["cleanup", "0"], capture_output=True, text=True, timeout=180)
 
     os.makedirs(artifact_dir, exist_ok=True)
     hist_path = os.path.join(artifact_dir, "elle_history.json")
@@ -497,20 +506,26 @@ def run_official_elle_cli(
         f.write(out_txt + "\n")
 
     valid = False
-    try:
-        parsed = json.loads(proc.stdout.strip())
-        if isinstance(parsed, dict):
-            if "valid?" in parsed:
-                valid = bool(parsed["valid?"])
-            else:
-                vals = list(parsed.values())
-                valid = bool(vals) and all(isinstance(v, dict) and v.get("valid?") is True for v in vals)
-    except Exception:
-        valid = (proc.returncode == 0 and ('"valid?":true' in out_txt or '"valid?": true' in out_txt or ":valid? true" in out_txt))
+    if proc.returncode == 0:
+        try:
+            parsed = json.loads(proc.stdout.strip())
+            if isinstance(parsed, dict):
+                if "valid?" in parsed:
+                    valid = bool(parsed["valid?"])
+                else:
+                    vals = list(parsed.values())
+                    valid = bool(vals) and all(isinstance(v, dict) and v.get("valid?") is True for v in vals)
+        except Exception:
+            valid = ('"valid?":true' in out_txt or '"valid?": true' in out_txt or ":valid? true" in out_txt)
 
     anomalies = []
     if stats["ok"] == 0:
         anomalies.append("elle-cli recorded 0 committed transactions")
+    if chaos_hook:
+        if stats["chaos_succeeded"] == 0:
+            anomalies.append(f"Chaos hook completed 0 successful fault rounds (failed={stats['chaos_failed']})")
+        if stats["chaos_failed"] > 0:
+            anomalies.append(f"Chaos hook failed {stats['chaos_failed']}/{stats['chaos_events']} rounds: {chaos_log}")
     if not valid:
         anomalies.append(f"Official elle-cli reported anomaly (rc={proc.returncode}): {out_txt[-300:]}")
     return {

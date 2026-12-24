@@ -28,4 +28,4 @@ fi
     --out "${OUT_JSON}" \
     --ops "${ELLE_OPS:-80}" \
     --artifact-dir "${RUN_DIR}/artifacts" \
-    "${EXTRA_ARGS[@]}"
+    ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

@@ -37,16 +37,23 @@ ART_DIR="${RUN_DIR}/artifacts/hammerdb"
 mkdir -p "${ART_DIR}"
 
 reset_suite_db "${DB}" "${TABLE_AM}"
-trap 'drop_suite_db "${DB}"' EXIT
+cleanup_hdb() {
+    rm -f "${ART_DIR}/hammerdb_build.tcl" "${ART_DIR}/hammerdb_run.tcl" || true
+    drop_suite_db "${DB}"
+}
+trap cleanup_hdb EXIT
 
 ROLE_PW="${PGPASSWORD:-hammerdb_tpcc}"
+SQL_PW="${ROLE_PW//\'/\'\'}"
+TCL_PW="$("${E2E_PYTHON}" -c 'import sys; s=sys.argv[1]; print("{" + s.replace("\\","\\\\").replace("{","\\{").replace("}","\\}") + "}")' "${ROLE_PW}")"
 psql_exec postgres -c \
-    "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'tpcc') THEN CREATE ROLE tpcc LOGIN SUPERUSER PASSWORD '${ROLE_PW}'; ELSE ALTER ROLE tpcc PASSWORD '${ROLE_PW}'; END IF; END \$\$;" >/dev/null
+    "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'tpcc') THEN CREATE ROLE tpcc LOGIN SUPERUSER PASSWORD '${SQL_PW}'; ELSE ALTER ROLE tpcc PASSWORD '${SQL_PW}'; END IF; END \$\$;" >/dev/null
 psql_exec postgres -c "ALTER DATABASE \"${DB}\" OWNER TO tpcc;" >/dev/null
 psql_exec postgres -c "ALTER ROLE tpcc SET default_table_access_method = '${TABLE_AM}';" >/dev/null
 
 SSLMODE="${PGSSLMODE:-prefer}"
-HOST_NAME="${PGHOST:-127.0.0.1}"
+HOST_NAME="${PGHOST_TCP:-${PGHOST:-127.0.0.1}}"
+[[ "${HOST_NAME}" == /* ]] && HOST_NAME="127.0.0.1"
 HOST_ADDR="${PGHOSTADDR:-}"
 DOCKER_HOST_ARGS=()
 if [[ "${RUN_MODE}" == "docker" ]]; then
@@ -58,9 +65,11 @@ if [[ "${RUN_MODE}" == "docker" ]]; then
         fi
     elif [[ "${HOST_NAME}" == "127.0.0.1" || "${HOST_NAME}" == "localhost" ]]; then
         HOST_NAME="host.docker.internal"
+        DOCKER_HOST_ARGS=("--add-host=host.docker.internal:host-gateway")
     fi
 fi
 
+umask 077
 cat > "${ART_DIR}/hammerdb_build.tcl" <<EOF
 puts "=== HammerDB Build Schema (${WAREHOUSES} warehouses, ${BUILD_VUSERS} loaders) ==="
 dbset db pg
@@ -69,10 +78,10 @@ diset connection pg_host ${HOST_NAME}
 diset connection pg_port ${PGPORT:-5432}
 diset connection pg_sslmode ${SSLMODE}
 diset tpcc pg_superuser ${PGUSER:-postgres}
-diset tpcc pg_superuserpass ${ROLE_PW}
+diset tpcc pg_superuserpass ${TCL_PW}
 diset tpcc pg_defaultdbase postgres
 diset tpcc pg_user tpcc
-diset tpcc pg_pass ${ROLE_PW}
+diset tpcc pg_pass ${TCL_PW}
 diset tpcc pg_dbase ${DB}
 diset tpcc pg_count_ware ${WAREHOUSES}
 diset tpcc pg_num_vu ${BUILD_VUSERS}
@@ -90,10 +99,10 @@ diset connection pg_host ${HOST_NAME}
 diset connection pg_port ${PGPORT:-5432}
 diset connection pg_sslmode ${SSLMODE}
 diset tpcc pg_superuser ${PGUSER:-postgres}
-diset tpcc pg_superuserpass ${ROLE_PW}
+diset tpcc pg_superuserpass ${TCL_PW}
 diset tpcc pg_defaultdbase postgres
 diset tpcc pg_user tpcc
-diset tpcc pg_pass ${ROLE_PW}
+diset tpcc pg_pass ${TCL_PW}
 diset tpcc pg_dbase ${DB}
 diset tpcc pg_driver timed
 diset tpcc pg_rampup ${RAMPUP_MIN}
@@ -115,24 +124,51 @@ vudestroy
 puts "=== HammerDB Run Complete ==="
 EOF
 
+HDB_TIMEOUT="${HAMMERDB_TIMEOUT:-$(( (RAMPUP_MIN + DURATION_MIN) * 60 + 600 ))}"
 run_hdb() {
     local tcl_name="$1"
+    local log_file="$2"
     if [[ "${RUN_MODE}" == "native" ]]; then
-        (cd "${HAMMERDB_DIR}" && ./hammerdbcli tcl auto "${ART_DIR}/${tcl_name}")
+        "${E2E_PYTHON}" - "${HAMMERDB_DIR}" "${HDB_TIMEOUT}" "${log_file}" ./hammerdbcli tcl auto "${ART_DIR}/${tcl_name}" <<'PY'
+import subprocess, sys
+cwd, timeout_s, log_file, *cmd = sys.argv[1:]
+with open(log_file, "w", encoding="utf-8") as lf:
+    try:
+        p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=float(timeout_s))
+        sys.stdout.write(p.stdout); lf.write(p.stdout)
+        sys.exit(p.returncode)
+    except subprocess.TimeoutExpired as exc:
+        out = (exc.stdout or "") if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
+        sys.stdout.write(out + f"\n[TIMEOUT] HammerDB exceeded {timeout_s}s\n")
+        lf.write(out + f"\n[TIMEOUT] HammerDB exceeded {timeout_s}s\n")
+        sys.exit(124)
+PY
     else
-        docker run --rm "${DOCKER_HOST_ARGS[@]}" -v "${ART_DIR}:/work" "${HAMMERDB_IMAGE}" \
-            ./hammerdbcli tcl auto "/work/${tcl_name}"
+        "${E2E_PYTHON}" - "${HDB_TIMEOUT}" "${log_file}" docker run --rm ${DOCKER_HOST_ARGS[@]+"${DOCKER_HOST_ARGS[@]}"} -v "${ART_DIR}:/work" "${HAMMERDB_IMAGE}" ./hammerdbcli tcl auto "/work/${tcl_name}" <<'PY'
+import subprocess, sys
+timeout_s, log_file, *cmd = sys.argv[1:]
+with open(log_file, "w", encoding="utf-8") as lf:
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=float(timeout_s))
+        sys.stdout.write(p.stdout); lf.write(p.stdout)
+        sys.exit(p.returncode)
+    except subprocess.TimeoutExpired as exc:
+        out = (exc.stdout or "") if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
+        sys.stdout.write(out + f"\n[TIMEOUT] HammerDB exceeded {timeout_s}s\n")
+        lf.write(out + f"\n[TIMEOUT] HammerDB exceeded {timeout_s}s\n")
+        sys.exit(124)
+PY
     fi
 }
 
-log_info "Building HammerDB TPROC-C schema (mode=${RUN_MODE}, warehouses=${WAREHOUSES}, loaders=${BUILD_VUSERS}, table_am=${TABLE_AM})..."
-run_hdb hammerdb_build.tcl 2>&1 | tee "${ART_DIR}/hammerdb_build.log"
+log_info "Building HammerDB TPROC-C schema (mode=${RUN_MODE}, warehouses=${WAREHOUSES}, loaders=${BUILD_VUSERS}, timeout=${HDB_TIMEOUT}s, table_am=${TABLE_AM})..."
+run_hdb hammerdb_build.tcl "${ART_DIR}/hammerdb_build.log"
 
 AM_CHECK="$(psql_exec "${DB}" -At -c "SELECT COUNT(*), COUNT(*) FILTER (WHERE a.amname = '${TABLE_AM}') FROM pg_class c JOIN pg_am a ON c.relam = a.oid JOIN pg_namespace n ON c.relnamespace = n.oid WHERE n.nspname = 'public' AND c.relkind = 'r';")"
 psql_exec "${DB}" -c "SELECT c.relname, a.amname, pg_size_pretty(pg_total_relation_size(c.oid)) AS pg_size FROM pg_class c JOIN pg_am a ON c.relam = a.oid JOIN pg_namespace n ON c.relnamespace = n.oid WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY c.relname;" > "${ART_DIR}/hammerdb_tables.txt"
 
-log_info "Running HammerDB TPROC-C timed workload (${DURATION_MIN}m, rampup=${RAMPUP_MIN}m, vusers=${VUSERS})..."
-run_hdb hammerdb_run.tcl 2>&1 | tee "${ART_DIR}/hammerdb_run.log"
+log_info "Running HammerDB TPROC-C timed workload (${DURATION_MIN}m, rampup=${RAMPUP_MIN}m, vusers=${VUSERS}, timeout=${HDB_TIMEOUT}s)..."
+run_hdb hammerdb_run.tcl "${ART_DIR}/hammerdb_run.log"
 
 "${E2E_PYTHON}" - "${OUT_JSON}" "${T0}" "${ART_DIR}/hammerdb_run.log" "${WAREHOUSES}" "${VUSERS}" "${DURATION_MIN}" "${TABLE_AM}" "${AM_CHECK}" "${RUN_MODE}" <<'PY'
 import datetime, json, re, sys, time
@@ -147,6 +183,8 @@ tpm = int(m.group(2)) if m else 0
 errors = []
 if total_tbl < 9 or am_tbl != total_tbl:
     errors.append(f"Expected >=9 TPC-C tables USING '{table_am}', got {am_tbl}/{total_tbl}")
+if re.search(r"Error in Virtual User|FATAL:|ORA-\d+|could not connect", txt, re.I):
+    errors.append("HammerDB log reported virtual user / connection error")
 if not m or nopm <= 0:
     errors.append("HammerDB did not emit a valid TEST RESULT / NOPM / TPM line")
 

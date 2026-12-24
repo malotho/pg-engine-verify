@@ -28,6 +28,7 @@ cat > "${INNER_SCRIPT}" <<'INNER'
 set -euo pipefail
 TARGET_DIR="$1"
 SECONDS_RUN="$2"
+LTP_DIR="${3:-}"
 if ! command -v fio >/dev/null 2>&1; then
   echo "MISSING_FIO"
   exit 20
@@ -35,10 +36,10 @@ fi
 mkdir -p "${TARGET_DIR}/fio" "${TARGET_DIR}/fsx" "${TARGET_DIR}/fsstress"
 FSX=""
 FSSTRESS=""
-for p in /opt/atum-build/xfstests-dev/ltp/fsx /usr/lib/xfstests/ltp/fsx "$(command -v fsx 2>/dev/null || true)"; do
+for p in ${LTP_DIR:+"${LTP_DIR}/fsx"} /usr/lib/xfstests/ltp/fsx /usr/local/lib/xfstests/ltp/fsx "$(command -v fsx 2>/dev/null || true)"; do
   [[ -n "$p" && -x "$p" ]] && { FSX="$p"; break; }
 done
-for p in /opt/atum-build/xfstests-dev/ltp/fsstress /usr/lib/xfstests/ltp/fsstress "$(command -v fsstress 2>/dev/null || true)"; do
+for p in ${LTP_DIR:+"${LTP_DIR}/fsstress"} /usr/lib/xfstests/ltp/fsstress /usr/local/lib/xfstests/ltp/fsstress "$(command -v fsstress 2>/dev/null || true)"; do
   [[ -n "$p" && -x "$p" ]] && { FSSTRESS="$p"; break; }
 done
 
@@ -109,10 +110,11 @@ INNER
 
 set +e
 if [[ -n "${EXEC_PREFIX}" ]]; then
-    eval "${EXEC_PREFIX} bash -s -- '${FS_DIR}' '${SECS}'" < "${INNER_SCRIPT}" 2>&1 | tee "${ART_DIR}/fs_torture_status.txt"
+    read -r -a _prefix_cmd <<< "${EXEC_PREFIX}"
+    "${_prefix_cmd[@]}" bash -s -- "${FS_DIR}" "${SECS}" "${XFSTESTS_LTP_DIR:-}" < "${INNER_SCRIPT}" 2>&1 | tee "${ART_DIR}/fs_torture_status.txt"
     rc=${PIPESTATUS[0]}
 else
-    bash "${INNER_SCRIPT}" "${FS_DIR}" "${SECS}" 2>&1 | tee "${ART_DIR}/fs_torture_status.txt"
+    bash "${INNER_SCRIPT}" "${FS_DIR}" "${SECS}" "${XFSTESTS_LTP_DIR:-}" 2>&1 | tee "${ART_DIR}/fs_torture_status.txt"
     rc=${PIPESTATUS[0]}
 fi
 set -e

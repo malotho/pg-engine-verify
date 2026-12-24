@@ -108,7 +108,9 @@ def run_upstream_java_sqlancer(
 
     lib_dir = os.path.join(os.path.dirname(os.path.abspath(sqlancer_jar)), "lib")
     classpath = f"{sqlancer_jar}:{lib_dir}/*" if os.path.isdir(lib_dir) else sqlancer_jar
-    host = os.environ.get("PGHOST", "127.0.0.1")
+    host = os.environ.get("PGHOST_TCP") or os.environ.get("PGHOST", "127.0.0.1")
+    if host.startswith("/"):
+        host = "127.0.0.1"
     port = str(os.environ.get("PGPORT", "5432"))
     user = os.environ.get("PGUSER", "postgres")
     pw = os.environ.get("PGPASSWORD", "")
@@ -357,8 +359,12 @@ def main() -> int:
                 art_log,
                 args.install_template0,
             )
-            if java_res.get("ran") and java_res.get("rc", 0) != 0:
+            if not java_res.get("ran"):
+                failures.append(f"SQLancer-Java explicitly requested but did not run: {java_res.get('reason', 'unknown')}")
+            elif java_res.get("rc", 0) != 0:
                 failures.append(f"SQLancer-Java ({args.oracle}) exited {java_res['rc']}: {java_res.get('error_excerpt', '')[:200]}")
+            elif java_res.get("queries_executed", 0) <= 0:
+                failures.append(f"SQLancer-Java ({args.oracle}) executed 0 queries (check {art_log})")
 
         metrics = {
             "iterations": args.iterations,

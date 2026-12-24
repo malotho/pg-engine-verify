@@ -18,4 +18,4 @@ fi
     --seconds "${SOAK_SECONDS:-15}" \
     --telemetry "${RUN_DIR}/artifacts/soak_telemetry.csv" \
     --out "${OUT_JSON}" \
-    "${EXTRA_ARGS[@]}"
+    ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

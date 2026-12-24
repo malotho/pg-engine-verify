@@ -27,4 +27,4 @@ fi
     --db "${DB}" \
     --out "${OUT_JSON}" \
     --iterations "${FUZZ_ITERATIONS:-60}" \
-    "${EXTRA_ARGS[@]}"
+    ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

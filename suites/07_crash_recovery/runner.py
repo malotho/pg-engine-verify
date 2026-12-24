@@ -53,16 +53,20 @@ def kill_postmaster_and_children(pgdata: str) -> int:
     return killed
 
 
+_ENV_LOCK = threading.Lock()
+
+
 def connect_local(sockdir: str, port: int, dbname: str = "postgres", autocommit: bool = False):
-    # Clear remote PGHOSTADDR/PGSSLMODE/PGPASSWORD inherited from target env so libpq uses the local Unix socket.
-    saved = {}
-    for k in ("PGHOST", "PGHOSTADDR", "PGSSLMODE", "PGPASSWORD", "PGPORT", "PGUSER"):
-        if k in os.environ:
-            saved[k] = os.environ.pop(k)
-    try:
-        return psycopg.connect(host=sockdir, port=port, user="postgres", dbname=dbname, autocommit=autocommit)
-    finally:
-        os.environ.update(saved)
+    # Serialize env scrubbing across worker threads so libpq connects strictly over the local Unix socket.
+    with _ENV_LOCK:
+        saved = {}
+        for k in ("PGHOST", "PGHOSTADDR", "PGSSLMODE", "PGPASSWORD", "PGPORT", "PGUSER"):
+            if k in os.environ:
+                saved[k] = os.environ.pop(k)
+        try:
+            return psycopg.connect(host=sockdir, port=port, user="postgres", dbname=dbname, autocommit=autocommit)
+        finally:
+            os.environ.update(saved)
 
 
 def start_cluster(pg_bin: str, pgdata: str, logfile: str):

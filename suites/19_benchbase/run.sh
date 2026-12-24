@@ -34,10 +34,18 @@ if [[ ! -f "${SAMPLE_CFG}" ]]; then
 fi
 
 reset_suite_db "${DB}" "${TABLE_AM}"
-trap 'drop_suite_db "${DB}"' EXIT
+GEN_CFG=""
+HOSTS_FILE=""
+cleanup_bb() {
+    [[ -n "${GEN_CFG}" && -f "${GEN_CFG}" ]] && rm -f "${GEN_CFG}" || true
+    [[ -n "${HOSTS_FILE}" && -f "${HOSTS_FILE}" ]] && rm -f "${HOSTS_FILE}" || true
+    drop_suite_db "${DB}"
+}
+trap cleanup_bb EXIT
 
 SSLMODE="${PGSSLMODE:-prefer}"
-HOST_NAME="${PGHOST:-127.0.0.1}"
+HOST_NAME="${PGHOST_TCP:-${PGHOST:-127.0.0.1}}"
+[[ "${HOST_NAME}" == /* ]] && HOST_NAME="127.0.0.1"
 HOST_ADDR="${PGHOSTADDR:-}"
 HOSTS_FLAG=()
 if [[ -n "${HOST_ADDR}" && "${HOST_NAME}" != "${HOST_ADDR}" ]]; then
@@ -47,6 +55,7 @@ if [[ -n "${HOST_ADDR}" && "${HOST_NAME}" != "${HOST_ADDR}" ]]; then
 fi
 
 GEN_CFG="${ART_DIR}/benchbase_${BENCHMARK}.xml"
+umask 077
 "${E2E_PYTHON}" - "${SAMPLE_CFG}" "${GEN_CFG}" "${HOST_NAME}" "${PGPORT:-5432}" "${DB}" "${PGUSER:-postgres}" "${PGPASSWORD:-}" "${SSLMODE}" "${SCALE}" "${TERMINALS}" "${SECONDS_RUN}" "${WARMUP_SEC}" "${RATE}" <<'PY'
 import sys, xml.etree.ElementTree as ET
 src, dst, host, port, db, user, pw, sslmode, scale, terms, secs, warmup, rate = sys.argv[1:14]
@@ -165,6 +174,8 @@ if total_tbl == 0 or am_tbl != total_tbl:
     errors.append(f"Table AM mismatch: {am_tbl}/{total_tbl} tables use '{table_am}'")
 if throughput <= 0:
     errors.append("BenchBase reported 0 throughput")
+if goodput <= 0:
+    errors.append("BenchBase reported 0 goodput")
 
 metrics = {
     "benchmark": bm,

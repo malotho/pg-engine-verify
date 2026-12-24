@@ -213,11 +213,12 @@ def test_go_pgx(go_bin: str, dbname: str) -> str:
     port = os.environ.get("PGPORT", "5432")
     user = os.environ.get("PGUSER", "postgres")
     pw = os.environ.get("PGPASSWORD", "")
+    from urllib.parse import quote
     if host.startswith("/"):
-        dsn = f"postgres://{user}@/{dbname}?host={host}&port={port}"
+        dsn = f"postgres://{quote(user, safe='')}@/{quote(dbname, safe='')}?host={quote(host, safe='')}&port={port}"
     else:
-        auth = f"{user}:{pw}@" if pw else f"{user}@"
-        dsn = f"postgres://{auth}{host}:{port}/{dbname}?sslmode={sslmode}"
+        auth = f"{quote(user, safe='')}:{quote(pw, safe='')}@" if pw else f"{quote(user, safe='')}@"
+        dsn = f"postgres://{auth}{host}:{port}/{quote(dbname, safe='')}?sslmode={quote(sslmode, safe='')}"
     try:
         proc = subprocess.run([go_bin, dsn], capture_output=True, text=True, timeout=60)
     except subprocess.TimeoutExpired:

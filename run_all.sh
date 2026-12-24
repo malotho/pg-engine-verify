@@ -211,14 +211,24 @@ export E2E_PYTHON
 E2E_PYTHON="$(pick_python)"
 
 if [[ -n "${SOAK_HOURS_OVERRIDE}" && -z "${SOAK_SECONDS_OVERRIDE}" ]]; then
-    SOAK_SECONDS_OVERRIDE="$("${E2E_PYTHON}" -c "print(max(15, int(round(float('${SOAK_HOURS_OVERRIDE}') * 3600))))")"
+    SOAK_SECONDS_OVERRIDE="$("${E2E_PYTHON}" - "${SOAK_HOURS_OVERRIDE}" <<'PY'
+import math, sys
+try:
+    hours = float(sys.argv[1])
+except ValueError:
+    raise SystemExit(f"Invalid --soak-hours value: {sys.argv[1]!r}")
+if not math.isfinite(hours) or hours <= 0:
+    raise SystemExit(f"--soak-hours must be a positive finite number, got {sys.argv[1]!r}")
+print(max(15, int(round(hours * 3600))))
+PY
+)"
 fi
 
 append_unique_suites() {
     local cand exists
     for cand in "$@"; do
         exists=0
-        for s in "${SELECTED_SUITES[@]:-}"; do
+        for s in ${SELECTED_SUITES[@]+"${SELECTED_SUITES[@]}"}; do
             [[ "$s" == "$cand" ]] && { exists=1; break; }
         done
         [[ "${exists}" -eq 0 ]] && SELECTED_SUITES+=("$cand")
@@ -371,6 +381,9 @@ else
     export PGUSER="${PGUSER:-postgres}"
     export PGDATABASE="${PGDATABASE:-postgres}"
     export PGHOST_TCP="${PGHOST}"
+    [[ -n "${PGHOSTADDR:-}" ]] && export PGHOSTADDR
+    [[ -n "${PGSSLMODE:-}" ]] && export PGSSLMODE
+    [[ -n "${PGPASSWORD:-}" ]] && export PGPASSWORD
     log_info "Connecting to target server ${PGUSER}@${PGHOST}:${PGPORT}/${PGDATABASE} (hostaddr=${PGHOSTADDR:-direct}, sslmode=${PGSSLMODE:-default})..."
     CONNECT_ERR_LOG="${RUN_DIR}/logs/connect_check.err"
     mkdir -p "${RUN_DIR}/logs"
@@ -421,8 +434,8 @@ for suite_id in "${SELECTED_SUITES[@]}"; do
         fi
     fi
 
-    st="$("${E2E_PYTHON}" -c "import json; d=json.load(open('${suite_json}')); print(d.get('status','FAIL'))")"
-    summ="$("${E2E_PYTHON}" -c "import json; d=json.load(open('${suite_json}')); print(d.get('summary',''))")"
+    st="$("${E2E_PYTHON}" -c "import json,sys; d=json.load(open(sys.argv[1])); print(d.get('status','FAIL'))" "${suite_json}")"
+    summ="$("${E2E_PYTHON}" -c "import json,sys; d=json.load(open(sys.argv[1])); print(d.get('summary',''))" "${suite_json}")"
 
     case "${st}" in
         PASS) log_ok   "${suite_id} [${elapsed}s] — ${summ}" ;;

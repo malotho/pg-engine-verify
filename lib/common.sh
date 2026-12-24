@@ -210,7 +210,9 @@ EOF
     log_info "Starting local PostgreSQL server (log: ${logfile})..."
     "${PG_BIN_DIR}/pg_ctl" -D "${pgdata}" -l "${logfile}" -w -t 30 start >/dev/null
 
+    unset PGHOSTADDR PGSSLMODE
     export PGHOST="${sockdir}"
+    export PGHOST_TCP="127.0.0.1"
     export PGPORT="${port}"
     export PGUSER="postgres"
     export PGPASSWORD=""
