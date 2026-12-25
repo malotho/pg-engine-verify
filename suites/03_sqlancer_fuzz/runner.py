@@ -9,10 +9,14 @@ import argparse
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from typing import Dict, List, Optional
+
+from psycopg import sql
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../lib")))
 import pg_helpers as h
@@ -93,6 +97,100 @@ def setup_twin_tables(conn, dbname: str, table_am: str, ref_am: str, do_diff: bo
     h.run_maintenance(dbname, "fuzz_target")
 
 
+def build_role_ddl(
+    role_name: str,
+    role_pw: str,
+    table_am: str,
+    role_exists: bool,
+    is_superuser: bool,
+) -> List[sql.Composable]:
+    """Build SQL-injection-safe role DDL without $1 bind placeholders (forbidden in PG utility DDL)."""
+    verb = sql.SQL("ALTER ROLE") if role_exists else sql.SQL("CREATE ROLE")
+    priv = sql.SQL("SUPERUSER") if is_superuser else sql.SQL("CREATEDB")
+    return [
+        sql.SQL("{} {} LOGIN {} PASSWORD {}").format(
+            verb,
+            sql.Identifier(role_name),
+            priv,
+            sql.Literal(role_pw),
+        ),
+        sql.SQL("ALTER ROLE {} SET default_table_access_method = {}").format(
+            sql.Identifier(role_name),
+            sql.Literal(table_am),
+        ),
+    ]
+
+
+def write_pgjdbc_driverconfig(work_dir: str, env: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """Write org/postgresql/driverconfig.properties so unmodified sqlancer.jar negotiates TLS + SNI."""
+    src_env = os.environ if env is None else env
+    sslmode = src_env.get("PGSSLMODE", "").strip()
+    if not sslmode or sslmode.lower() == "disable":
+        return None
+
+    def _esc(val: str) -> str:
+        return val.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+
+    cfg_dir = os.path.join(work_dir, "org", "postgresql")
+    os.makedirs(cfg_dir, exist_ok=True)
+    cfg_path = os.path.join(cfg_dir, "driverconfig.properties")
+    lines = [f"sslmode={_esc(sslmode)}\n"]
+    sslrootcert = src_env.get("PGSSLROOTCERT", "").strip()
+    if sslrootcert:
+        lines.append(f"sslrootcert={_esc(sslrootcert)}\n")
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+    return cfg_path
+
+
+def build_sqlancer_java_cmd(
+    java_bin: str,
+    effective_cp: str,
+    hosts_file: Optional[str],
+    threads: int,
+    timeout_sec: int,
+    role_name: str,
+    role_pw: str,
+    host: str,
+    port: str,
+    oracle: str,
+) -> List[str]:
+    cmd = [java_bin, "-Xmx2g"]
+    if hosts_file:
+        cmd.append(f"-Djdk.net.hosts.file={hosts_file}")
+    cmd.extend([
+        "-cp", effective_cp,
+        "sqlancer.Main",
+        "--num-threads", str(threads),
+        "--timeout-seconds", str(timeout_sec),
+        "--num-tries", str(max(1, threads)),
+        "--num-queries", "5000",
+        "--log-execution-time", "false",
+        "--username", role_name,
+        "--password", role_pw,
+        "--host", host,
+        "--port", port,
+        "postgres",
+        "--oracle", oracle,
+        "--test-collations", "false",
+    ])
+    return cmd
+
+
+def _install_extensions_and_verify_am(dbname: str, exts: List[str], table_am: str) -> None:
+    conn = h.connect(dbname, autocommit=True, table_am="")
+    try:
+        with conn.cursor() as cur:
+            for ext in exts:
+                cur.execute(sql.SQL("CREATE EXTENSION IF NOT EXISTS {}").format(sql.Identifier(ext)))
+            if table_am:
+                cur.execute("SELECT 1 FROM pg_am WHERE amname = %s", (table_am,))
+                if cur.fetchone() is None:
+                    raise RuntimeError(f"Table access method {table_am!r} is missing in pg_am of database {dbname!r}")
+    finally:
+        conn.close()
+
+
 def run_upstream_java_sqlancer(
     java_bin: str,
     sqlancer_jar: str,
@@ -112,69 +210,76 @@ def run_upstream_java_sqlancer(
     if host.startswith("/"):
         host = "127.0.0.1"
     port = str(os.environ.get("PGPORT", "5432"))
-    user = os.environ.get("PGUSER", "postgres")
     pw = os.environ.get("PGPASSWORD", "")
     exts = [e.strip() for e in os.environ.get("PG_EXTENSIONS", "").split(",") if e.strip()]
 
     # Prepare dedicated sqlancer role defaulting to TABLE_AM + entry database 'test'
-    admin = h.connect("postgres", autocommit=True)
+    admin = h.connect("postgres", autocommit=True, table_am="")
     role_name = "sqlancer"
     role_pw = pw or "sqlancer"
+    do_template0 = bool(exts) and (install_template0 or os.environ.get("SQLANCER_SKIP_TEMPLATE0", "0") != "1")
     try:
         with admin.cursor() as cur:
+            cur.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
+            srow = cur.fetchone()
+            is_super = bool(srow and srow[0])
+
             if exts:
-                tpl = h.connect("template1", autocommit=True)
-                try:
-                    with tpl.cursor() as tcur:
-                        for ext in exts:
-                            tcur.execute(f'CREATE EXTENSION IF NOT EXISTS "{ext}"')
-                finally:
-                    tpl.close()
-                if install_template0:
+                _install_extensions_and_verify_am("template1", exts, table_am)
+                if do_template0 and is_super:
+                    cur.execute(
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                        "WHERE datname = 'template0' AND pid <> pg_backend_pid()"
+                    )
                     cur.execute("UPDATE pg_database SET datallowconn = true WHERE datname = 'template0'")
-                    tpl0 = h.connect("template0", autocommit=True)
                     try:
-                        with tpl0.cursor() as t0cur:
-                            for ext in exts:
-                                t0cur.execute(f'CREATE EXTENSION IF NOT EXISTS "{ext}"')
+                        _install_extensions_and_verify_am("template0", exts, table_am)
                     finally:
-                        tpl0.close()
+                        cur.execute(
+                            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                            "WHERE datname = 'template0' AND pid <> pg_backend_pid()"
+                        )
                         cur.execute("UPDATE pg_database SET datallowconn = false WHERE datname = 'template0'")
+
             cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role_name,))
-            if cur.fetchone():
-                cur.execute(f'ALTER ROLE "{role_name}" LOGIN SUPERUSER PASSWORD %s', (role_pw,))
-            else:
-                cur.execute(f'CREATE ROLE "{role_name}" LOGIN SUPERUSER PASSWORD %s', (role_pw,))
-            cur.execute(f"ALTER ROLE \"{role_name}\" SET default_table_access_method = '{table_am}'")
+            role_exists = cur.fetchone() is not None
+            for ddl_stmt in build_role_ddl(
+                role_name=role_name,
+                role_pw=role_pw,
+                table_am=table_am,
+                role_exists=role_exists,
+                is_superuser=is_super,
+            ):
+                cur.execute(ddl_stmt)
+
             cur.execute("SELECT 1 FROM pg_database WHERE datname = 'test'")
             if not cur.fetchone():
-                cur.execute(f'CREATE DATABASE test OWNER "{role_name}"')
+                cur.execute(sql.SQL("CREATE DATABASE test OWNER {}").format(sql.Identifier(role_name)))
+            elif is_super:
+                cur.execute(sql.SQL("ALTER DATABASE test OWNER TO {}").format(sql.Identifier(role_name)))
+
+        _install_extensions_and_verify_am("test", exts, table_am)
     finally:
         admin.close()
 
     os.makedirs(os.path.dirname(os.path.abspath(artifact_log)), exist_ok=True)
     work_dir = tempfile.mkdtemp(prefix="pg_verify_sqlancer_")
     hosts_file = h.write_jdk_hosts_file(os.path.join(work_dir, "jdk_sni.hosts"))
+    driver_cfg = write_pgjdbc_driverconfig(work_dir)
+    effective_cp = f"{work_dir}:{classpath}" if driver_cfg else classpath
 
-    cmd = [java_bin, "-Xmx2g"]
-    if hosts_file:
-        cmd.append(f"-Djdk.net.hosts.file={hosts_file}")
-    cmd.extend([
-        "-cp", classpath,
-        "sqlancer.Main",
-        "--num-threads", str(threads),
-        "--timeout-seconds", str(timeout_sec),
-        "--num-tries", "1000000",
-        "--num-queries", "5000",
-        "--log-each-select", "false",
-        "--username", role_name,
-        "--password", role_pw,
-        "--host", host,
-        "--port", port,
-        "postgres",
-        "--oracle", oracle,
-        "--test-collations", "false",
-    ])
+    cmd = build_sqlancer_java_cmd(
+        java_bin=java_bin,
+        effective_cp=effective_cp,
+        hosts_file=hosts_file,
+        threads=threads,
+        timeout_sec=timeout_sec,
+        role_name=role_name,
+        role_pw=role_pw,
+        host=host,
+        port=port,
+        oracle=oracle,
+    )
 
     print(f"[SQLancer-Java] oracle={oracle} threads={threads} timeout={timeout_sec}s default_am={table_am}")
     try:
@@ -202,17 +307,16 @@ def run_upstream_java_sqlancer(
     finally:
         # Clean up temporary databaseN databases created by SQLancer
         try:
-            adm = h.connect("postgres", autocommit=True)
+            adm = h.connect("postgres", autocommit=True, table_am="")
             with adm.cursor() as cur:
                 cur.execute("SELECT datname FROM pg_database WHERE datname ~ '^database[0-9]+$'")
                 dbs = [r[0] for r in cur.fetchall()]
                 for d in dbs:
                     cur.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()", (d,))
-                    cur.execute(f'DROP DATABASE IF EXISTS "{d}"')
+                    cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(d)))
             adm.close()
         except Exception:
             pass
-        import shutil
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
